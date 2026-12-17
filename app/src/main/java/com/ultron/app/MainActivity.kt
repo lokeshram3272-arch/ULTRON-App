@@ -254,8 +254,16 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         thread {
             val action = try {
                 val local = localIntent(text)
-                local ?: GeminiClient.ask(apiKey, text, historySnapshot) { line ->
-                    runOnUiThread { appendLog(line) }
+                if (local != null) {
+                    local
+                } else {
+                    val logCallback: (String) -> Unit = { line -> runOnUiThread { appendLog(line) } }
+                    GeminiClient.ask(
+                        apiKey = apiKey,
+                        userText = text,
+                        history = historySnapshot,
+                        onLog = logCallback
+                    )
                 }
             } catch (e: Exception) {
                 UltronAction(intent = "chat", reply = "Error aaya: ${e.message?.take(80)}")

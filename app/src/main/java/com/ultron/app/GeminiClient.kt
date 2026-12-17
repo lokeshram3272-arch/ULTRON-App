@@ -142,8 +142,8 @@ Rules:
             var response: Response? = null
             try {
                 response = client.newCall(request).execute()
-                val rawBody = response.body()?.string() ?: ""
-                val code = response.code()
+                val rawBody = response.body?.string() ?: ""
+                val code = response.code
                 if (code >= 200 && code < 300) {
                     val modelText = extractModelText(rawBody)
                     if (modelText.isNotEmpty()) {
@@ -198,8 +198,8 @@ Rules:
             val url = API_BASE + "/v1beta/models?key=" + encodedKey + "&pageSize=100"
             val request = Request.Builder().url(url).get().build()
             response = client.newCall(request).execute()
-            val rawBody = response.body()?.string() ?: ""
-            val code = response.code()
+            val rawBody = response.body?.string() ?: ""
+            val code = response.code
             if (code < 200 || code >= 300) {
                 logLine(onLog, "[Gemini] models.list HTTP " + code + ": " + clip(rawBody, 300))
             } else {

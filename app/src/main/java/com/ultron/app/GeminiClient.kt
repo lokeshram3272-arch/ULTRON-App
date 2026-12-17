@@ -1,5 +1,6 @@
 package com.ultron.app
 
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -24,15 +25,33 @@ data class UltronAction(
 )
 
 object GeminiClient {
+    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+    private const val API_BASE = "https://generativelanguage.googleapis.com"
+
+    /**
+     * gemini-2.0-flash was shut down on 2026-06-01 (that caused the 404).
+     * Use currently active models. Ordered by preference: cheap/fast first,
+     * then stronger Flash models, then legacy 2.5 IDs that may still work for
+     * existing projects.
+     */
+    private val PREFERRED_MODELS = listOf(
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash"
+    )
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(40, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .build()
 
-    private const val MODEL = "gemini-2.0-flash"
-    private const val ENDPOINT =
-        "https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent"
+    /** Remember the last model that worked, so we don't re-probe every command. */
+    @Volatile
+    private var workingModel: String? = null
 
     private val systemPrompt = """
 You are Ultron, a multilingual Android voice assistant.
@@ -69,7 +88,16 @@ Rules:
 - No markdown. JSON only.
 """.trimIndent()
 
-    fun ask(apiKey: String, userText: String, history: List<Pair<String, String>>): UltronAction {
+    /**
+     * @param onLog optional UI logger: MainActivity passes { runOnUiThread { appendLog(it) } }
+     *              so the exact HTTP error body is visible in the response log.
+     */
+    fun ask(
+        apiKey: String,
+        userText: String,
+        history: List<Pair<String, String>>,
+        onLog: ((String) -> Unit)? = null
+    ): UltronAction {
         if (apiKey.isBlank()) {
             return UltronAction(
                 intent = "chat",
@@ -78,7 +106,6 @@ Rules:
         }
 
         val contents = JSONArray()
-        // include small history
         history.takeLast(6).forEach { (role, text) ->
             contents.put(
                 JSONObject()
@@ -92,6 +119,8 @@ Rules:
                 .put("parts", JSONArray().put(JSONObject().put("text", userText)))
         )
 
+        // NOTE: temperature/top_p/top_k are deprecated on Gemini 3.x/4.x and can
+        // return HTTP 400. Structured JSON output via responseMimeType is kept.
         val bodyJson = JSONObject()
             .put(
                 "system_instruction",
@@ -101,28 +130,140 @@ Rules:
             .put(
                 "generationConfig",
                 JSONObject()
-                    .put("temperature", 0.4)
-                    .put("maxOutputTokens", 400)
+                    .put("maxOutputTokens", 512)
                     .put("responseMimeType", "application/json")
             )
+            .toString()
+            .toRequestBody(JSON_MEDIA)
 
-        val req = Request.Builder()
-            .url("$ENDPOINT?key=$apiKey")
-            .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
+        val models = candidateModels(apiKey, onLog)
+        var lastCode = -1
+        var lastBody = ""
+        var lastModel = ""
 
-        client.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                return UltronAction(
-                    intent = "chat",
-                    reply = "Gemini error (${resp.code}). API key ya network check karo."
-                )
+        for (model in models) {
+            val url = "$API_BASE/v1beta/models/$model:generateContent".toHttpUrl()
+                .newBuilder()
+                .addQueryParameter("key", apiKey) // correct URL format: ?key=API_KEY
+                .build()
+            val req = Request.Builder().url(url).post(bodyJson).build()
+
+            try {
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        val text = extractModelText(raw)
+                        if (text.isNotBlank()) {
+                            workingModel = model
+                            onLog?.invoke("[Gemini] OK via $model")
+                            return parseAction(text, userText)
+                        }
+                        lastCode = resp.code
+                        lastBody = raw
+                        lastModel = model
+                        onLog?.invoke("[Gemini] $model returned HTTP ${resp.code} with empty text. Body: ${clip(raw)}")
+                        return@use
+                    }
+
+                    lastCode = resp.code
+                    lastBody = raw
+                    lastModel = model
+                    val detail = errorDetail(raw)
+                    onLog?.invoke("[Gemini] FAILED model=$model HTTP ${resp.code}: $detail | body: ${clip(raw)}")
+
+                    // Auth/quota errors won't be fixed by switching models.
+                    if (resp.code in listOf(400, 401, 403) && looksLikeKeyProblem(raw)) {
+                        return UltronAction(
+                            intent = "chat",
+                            reply = "Gemini $detail (model=$model, HTTP ${resp.code}). Body: ${clip(raw, 260)}"
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                lastBody = e.message.orEmpty()
+                onLog?.invoke("[Gemini] network error for $model: ${e.message}")
             }
-            val text = extractModelText(raw)
-            return parseAction(text, userText)
+        }
+
+        val detail = errorDetail(lastBody)
+        return UltronAction(
+            intent = "chat",
+            reply = "Gemini failed (model=$lastModel, HTTP $lastCode): $detail. Body: ${clip(lastBody, 300)}"
+        )
+    }
+
+    /** Query v1beta/models for models available to THIS key, then merge with preferences. */
+    private fun candidateModels(apiKey: String, onLog: ((String) -> Unit)?): List<String> {
+        val discovered = mutableListOf<String>()
+        try {
+            val url = "$API_BASE/v1beta/models".toHttpUrl()
+                .newBuilder()
+                .addQueryParameter("key", apiKey)
+                .addQueryParameter("pageSize", "100")
+                .build()
+            val req = Request.Builder().url(url).get().build()
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    onLog?.invoke("[Gemini] models.list HTTP ${resp.code}: ${clip(raw, 300)}")
+                } else {
+                    val root = JSONObject(raw)
+                    val arr = root.optJSONArray("models") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val name = o.optString("name", "").removePrefix("models/")
+                        if (name.isBlank()) continue
+                        val methods = o.optJSONArray("supportedGenerationMethods")
+                        val canGenerate = methods == null || (0 until methods.length()).any {
+                            methods.optString(it) == "generateContent"
+                        }
+                        if (canGenerate && name !in discovered) discovered.add(name)
+                    }
+                    onLog?.invoke("[Gemini] models.list: ${discovered.size} generateContent models available")
+                }
+            }
+        } catch (e: Exception) {
+            onLog?.invoke("[Gemini] models.list error: ${e.message}")
+        }
+
+        val result = LinkedHashSet<String>()
+        workingModel?.let { result.add(it) } // last known good first
+        PREFERRED_MODELS.forEach { result.add(it) }
+
+        // Prefer discovered models that are in our preference list, then other Flash models.
+        val prioritized = discovered
+            .filter { it in PREFERRED_MODELS }
+            .sortedBy { PREFERRED_MODELS.indexOf(it) }
+        val others = discovered
+            .filter { it !in PREFERRED_MODELS && (it.contains("flash", true) || it.contains("gemini-4")) }
+            .sorted()
+            .take(3)
+        (prioritized + others).forEach { result.add(it) }
+
+        return result.toList()
+    }
+
+    private fun looksLikeKeyProblem(raw: String): Boolean {
+        val msg = errorDetail(raw).lowercase()
+        return msg.contains("api key") || msg.contains("api_key") ||
+            msg.contains("permission") || msg.contains("credential") ||
+            msg.contains("quota") || msg.contains("not enabled")
+    }
+
+    private fun errorDetail(raw: String): String {
+        if (raw.isBlank()) return "empty error body"
+        return try {
+            val root = JSONObject(raw)
+            val err = root.optJSONObject("error")
+            err?.optString("message", "").takeIf { it.isNotBlank() }?.take(220)
+                ?: clip(raw, 220)
+        } catch (_: Exception) {
+            clip(raw, 220)
         }
     }
+
+    private fun clip(text: String, max: Int = 500): String =
+        text.replace('\n', ' ').trim().take(max)
 
     private fun extractModelText(raw: String): String {
         return try {

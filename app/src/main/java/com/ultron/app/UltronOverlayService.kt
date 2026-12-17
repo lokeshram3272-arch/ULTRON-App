@@ -181,8 +181,9 @@ class UltronOverlayService : Service() {
 
     private fun togglePanel() {
         panelVisible = !panelVisible
-        if (panel != null) {
-            panel.visibility = if (panelVisible) View.VISIBLE else View.GONE
+        val currentPanel = panel
+        if (currentPanel != null) {
+            currentPanel.visibility = if (panelVisible) View.VISIBLE else View.GONE
         }
     }
 

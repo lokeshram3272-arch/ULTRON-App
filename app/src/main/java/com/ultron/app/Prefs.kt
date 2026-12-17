@@ -1,0 +1,29 @@
+package com.ultron.app
+
+import android.content.Context
+
+object Prefs {
+    private const val FILE = "ultron_prefs"
+    private const val KEY_API = "gemini_api_key"
+    private const val KEY_VOICE_FEMALE = "voice_female"
+
+    fun getApiKey(context: Context): String {
+        return context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+            .getString(KEY_API, "")?.trim().orEmpty()
+    }
+
+    fun setApiKey(context: Context, value: String) {
+        context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+            .edit().putString(KEY_API, value.trim()).apply()
+    }
+
+    fun isFemaleVoice(context: Context): Boolean {
+        return context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+            .getBoolean(KEY_VOICE_FEMALE, false)
+    }
+
+    fun setFemaleVoice(context: Context, female: Boolean) {
+        context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_VOICE_FEMALE, female).apply()
+    }
+}

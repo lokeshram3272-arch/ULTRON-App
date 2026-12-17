@@ -9,4 +9,15 @@
     <string name="voice_male">Male Voice</string>
     <string name="voice_female">Female Voice</string>
     <string name="status_ready">Ready. Tap LISTEN or type a command.</string>
+    <string name="btn_read_screen">READ SCREEN</string>
+    <string name="btn_overlay">FLOAT</string>
+    <string name="overlay_title">Ultron Assist</string>
+    <string name="overlay_listen">LISTEN</string>
+    <string name="overlay_read">READ</string>
+    <string name="overlay_back">BACK</string>
+    <string name="overlay_home">HOME</string>
+    <string name="overlay_type">TYPE</string>
+    <string name="overlay_close">CLOSE</string>
+    <string name="overlay_hint">Text for focused field...</string>
+    <string name="overlay_result_empty">Screen tree will appear here.</string>
 </resources>

@@ -60,7 +60,7 @@ Keep replies short and voice-friendly (1-3 sentences).
 
 Return ONLY valid JSON with this schema:
 {
-  "intent": "open_app|youtube_search|spotify_search|whatsapp_msg|torch|volume|lock_screen|tap|scroll|chat",
+  "intent": "open_app|youtube_search|spotify_search|whatsapp_msg|torch|volume|lock_screen|back|home|recents|read_screen|type_text|tap_node|tap|scroll|chat",
   "app": "app name for open_app else empty",
   "query": "search text for youtube/spotify/chat context else empty",
   "phone": "phone number for whatsapp else empty",
@@ -81,9 +81,12 @@ Rules:
 - WhatsApp message/open chat => whatsapp_msg with phone/message when available.
 - Torch/flashlight on/off => torch with on.
 - Volume up/down/set/mute/max => volume.
-- Lock screen => lock_screen.
+- Lock screen => lock_screen. Back/home/recents => back/home/recents.
+- Read screen / what is on screen / kya dikh raha => read_screen.
+- Type text into focused field / YouTube search box => type_text, put text in message.
+- "first video play karo" / tap a named on-screen item => tap_node, put label in query.
 - Tap/click coordinates => tap with x,y.
-- Scroll up/down/left/right => scroll with direction.
+- Scroll up/down/left/right (neeche/upar scroll karo) => scroll with direction.
 - Normal question/chat => chat with helpful reply.
 - No markdown. JSON only.
 """.trimIndent()

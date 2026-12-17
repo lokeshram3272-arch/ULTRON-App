@@ -1,6 +1,7 @@
 package com.ultron.app
 
 import android.Manifest
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -44,6 +45,22 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private var installedApps: List<AppInfo> = emptyList()
 
+    private val overlayReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent == null) return
+            val action = intent.action ?: return
+            if (action == UltronOverlayService.ACTION_LISTEN_REQUEST) {
+                ensureMicAndListen()
+            } else if (action == UltronOverlayService.ACTION_SCREEN_READ) {
+                val text = intent.getStringExtra("text") ?: ""
+                if (text.isNotBlank()) {
+                    appendLog("Screen: $text")
+                    speak(text.take(180))
+                }
+            }
+        }
+    }
+
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -70,6 +87,21 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     override fun onResume() {
         super.onResume()
         updateAccessibilityStatus()
+        val filter = IntentFilter()
+        filter.addAction(UltronOverlayService.ACTION_LISTEN_REQUEST)
+        filter.addAction(UltronOverlayService.ACTION_SCREEN_READ)
+        try {
+            registerReceiver(overlayReceiver, filter)
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun onPause() {
+        try {
+            unregisterReceiver(overlayReceiver)
+        } catch (_: Exception) {
+        }
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -92,6 +124,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         binding.btnSettings.setOnClickListener { showSettingsDialog() }
+        binding.btnReadScreen.setOnClickListener { doReadScreen() }
+        binding.btnOverlay.setOnClickListener { toggleOverlay() }
         binding.btnListen.setOnClickListener {
             if (isListening) stopListening() else ensureMicAndListen()
         }
@@ -130,8 +164,31 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             .setNeutralButton("Accessibility") { _, _ ->
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
-            .setNegativeButton("Cancel", null)
+            .setNegativeButton("Overlay") { _, _ ->
+                toggleOverlay()
+            }
             .show()
+    }
+
+    private fun toggleOverlay() {
+        if (!Settings.canDrawOverlays(this)) {
+            appendLog("System: Overlay permission chahiye. Settings open kar raha hoon.")
+            speak("Overlay permission chahiye.")
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+            )
+            return
+        }
+        try {
+            startService(Intent(this, UltronOverlayService::class.java))
+            appendLog("System: Floating Ultron overlay started.")
+            speak("Floating overlay chal gaya.")
+        } catch (e: Exception) {
+            appendLog("System: Overlay start failed: ${e.message}")
+        }
     }
 
     private fun ensureMicAndListen() {
@@ -283,7 +340,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             "torch" -> toggleTorch(action.on ?: originalText.contains("on", true) || originalText.contains("chalu", true))
             "volume" -> handleVolume(action)
             "lock_screen" -> doAccessibilityAction("lock")
-            "tap" -> doTap(action.x, action.y)
+            "back" -> doAccessibilityAction("back")
+            "home" -> doAccessibilityAction("home")
+            "recents" -> doAccessibilityAction("recents")
+            "read_screen" -> doReadScreen()
+            "type_text" -> doTypeTextValue(action.message.ifBlank { extractTypeText(originalText) })
+            "tap_node" -> doTapNode(action.query.ifBlank { originalText })
+            "tap" -> doTap(action.x, action.y, action.query)
             "scroll" -> doScroll(action.direction.ifBlank { "down" })
             "chat" -> action.reply.ifBlank { "Haan, main sun raha hoon." }
             else -> action.reply.ifBlank { "Command samajh nahi aaya." }
@@ -307,6 +370,31 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val t = text.lowercase().trim()
         if (t.isBlank()) return null
 
+        if (t.contains("read screen") || t.contains("screen read") ||
+            t.contains("kya dikh raha") || t.contains("screen par kya")
+        ) {
+            return UltronAction(intent = "read_screen", reply = "Screen read kar raha hoon.")
+        }
+        if (t.contains("first video") || t.contains("pehla video") ||
+            t.contains("first reel") || t.contains("pehla reel")
+        ) {
+            return UltronAction(intent = "tap_node", query = "first video", reply = "Pehla video play kar raha hoon.")
+        }
+        if (t.startsWith("type ") || t.startsWith("likho ")) {
+            val value = t.replace(Regex("""^(type|likho)\s+""", RegexOption.IGNORE_CASE), "").trim()
+            if (value.isNotEmpty()) {
+                return UltronAction(intent = "type_text", message = value, reply = "Text type kar raha hoon.")
+            }
+        }
+        if (t == "back" || t == "peeche" || t == "wapas") {
+            return UltronAction(intent = "back", reply = "Back ja raha hoon.")
+        }
+        if (t == "home" || t == "home karo") {
+            return UltronAction(intent = "home", reply = "Home screen par ja raha hoon.")
+        }
+        if (t == "recents" || t == "recent apps") {
+            return UltronAction(intent = "recents", reply = "Recent apps khol raha hoon.")
+        }
 
         if (t.contains("torch") || t.contains("flash")) {
             val on = t.contains("on") || t.contains("chalu") || t.contains("jala")
@@ -541,11 +629,47 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         return if (ok) "$name action done." else "$name action failed (Accessibility permission/check)."
     }
 
-    private fun doTap(x: Int?, y: Int?): String {
+    private fun doTap(x: Int?, y: Int?, label: String = ""): String {
         val svc = UltronAccessibilityService.instance
             ?: return "Accessibility service enabled nahi hai."
-        if (x == null || y == null) return "Tap ke liye x,y coordinates chahiye."
-        return if (svc.doTap(x, y)) "Tap $x,$y done." else "Tap failed."
+        if (x == null || y == null) {
+            if (label.isNotBlank()) return doTapNode(label)
+            return "Tap ke liye x,y coordinates chahiye."
+        }
+        return if (svc.doTapOrClick(x, y, label)) "Tap done." else "Tap failed."
+    }
+
+    private fun doTapNode(query: String): String {
+        val svc = UltronAccessibilityService.instance
+            ?: return "Accessibility service enabled nahi hai."
+        return if (svc.clickNodeByText(query, 0)) {
+            "'$query' item click kar diya."
+        } else {
+            "'$query' item screen par nahi mila."
+        }
+    }
+
+    private fun doReadScreen(): String {
+        val svc = UltronAccessibilityService.instance
+            ?: return "Accessibility service enabled nahi hai."
+        val tree = svc.dumpActiveWindow()
+        appendLog("Screen tree:\n$tree")
+        return "Screen tree read ho gaya (${tree.length} chars). Log dekho."
+    }
+
+    private fun doTypeTextValue(value: String): String {
+        val svc = UltronAccessibilityService.instance
+            ?: return "Accessibility service enabled nahi hai."
+        return if (svc.doTypeText(value)) {
+            "Text '$value' focused field me type kar diya."
+        } else {
+            "Focused editable field nahi mila."
+        }
+    }
+
+    private fun extractTypeText(original: String): String {
+        val match = Regex("""(?:type|likho)\s+(.+)""", RegexOption.IGNORE_CASE).find(original)
+        return match?.groupValues?.get(1)?.trim() ?: original.trim()
     }
 
     private fun doScroll(direction: String): String {

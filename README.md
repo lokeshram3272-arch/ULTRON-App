@@ -7,7 +7,9 @@ Lightweight Android voice assistant app project (Ultron) designed to build a **d
 - Gemini API key saved locally with `SharedPreferences` (never hardcoded).
 - Voice input via Android `SpeechRecognizer` (hi-IN / mr-IN / en-IN / ta-IN).
 - Voice output via Android `TextToSpeech` with male/female pitch/voice selection.
-- Gemini REST (`gemini-2.0-flash`) for multilingual chat + JSON intent detection.
+- Gemini REST (auto-detects available models; `gemini-2.0-flash` is retired) for Hinglish/Hindi/Marathi/English chat + compact JSON actions.
+- Memory: remembers facts and serious/friendly/normal mode locally in SharedPreferences.
+- Multi-step commands: e.g. "Spotify par Man of Steel bajao" opens Spotify, searches, then tries to tap the result (no root/adb).
 - Direct app launching for installed apps (`PackageManager` + fuzzy match, no browser redirect).
 - Hardware/media: torch, volume, battery status, YouTube/Spotify search intents, WhatsApp draft intent.
 - Built-in `AccessibilityService` for lock/back/home/recents/tap/scroll (no root/ADB/Shizuku).

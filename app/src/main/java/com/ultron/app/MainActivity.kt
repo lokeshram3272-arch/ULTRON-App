@@ -13,6 +13,8 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -27,6 +29,8 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.ultron.app.databinding.ActivityMainBinding
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
@@ -40,6 +44,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening = false
     private val history = mutableListOf<Pair<String, String>>() // role, text
+    private val uiHandler = Handler(Looper.getMainLooper())
 
     private data class AppInfo(val label: String, val packageName: String)
 
@@ -81,7 +86,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         setupUi()
         refreshInstalledApps()
         updateAccessibilityStatus()
-        appendLog("Ultron ready. Hindi/Hinglish/Marathi/English/Tamil supported.")
+        appendLog("Ultron ready. LIA UI + VoxPilot-style agent loop active.")
+        appendLog("Safety: banking/payment/password/OTP apps are blocked from automation.")
     }
 
     override fun onResume() {
@@ -91,16 +97,18 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         filter.addAction(UltronOverlayService.ACTION_LISTEN_REQUEST)
         filter.addAction(UltronOverlayService.ACTION_SCREEN_READ)
         try {
-            registerReceiver(overlayReceiver, filter)
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(overlayReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(overlayReceiver, filter)
+            }
         } catch (_: Exception) {
         }
     }
 
     override fun onPause() {
-        try {
-            unregisterReceiver(overlayReceiver)
-        } catch (_: Exception) {
-        }
+        try { unregisterReceiver(overlayReceiver) } catch (_: Exception) {}
         super.onPause()
     }
 
@@ -131,18 +139,38 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         binding.btnSend.setOnClickListener { submitTypedCommand() }
         binding.inputCommand.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_SEND) {
-                submitTypedCommand(); true
-            } else false
+            if (actionId == EditorInfo.IME_ACTION_SEND) { submitTypedCommand(); true } else false
         }
+
+        // Quick action cards
+        binding.cardChat.setOnClickListener {
+            binding.bottomNav.selectedItemId = R.id.nav_chat
+            binding.inputCommand.requestFocus()
+            speak("Chat mode. Command bolo ya type karo.")
+        }
+        binding.cardScreen.setOnClickListener {
+            binding.bottomNav.selectedItemId = R.id.nav_home
+            doReadScreen()
+        }
+        binding.cardTools.setOnClickListener {
+            binding.bottomNav.selectedItemId = R.id.nav_settings
+            showToolsDialog()
+        }
+
+        binding.bottomNav.setOnItemSelectedListener { item ->
+            when (item.itemId) {
+                R.id.nav_home -> { binding.statusText.text = "Ready. Tap to talk."; true }
+                R.id.nav_chat -> { binding.inputCommand.requestFocus(); true }
+                R.id.nav_history -> { showHistoryDialog(); true }
+                R.id.nav_settings -> { showSettingsDialog(); true }
+                else -> false
+            }
+        }
+        binding.bottomNav.selectedItemId = R.id.nav_home
     }
 
     private fun updateVoiceLabel() {
-        binding.switchVoiceGender.text = if (binding.switchVoiceGender.isChecked) {
-            getString(R.string.voice_female)
-        } else {
-            getString(R.string.voice_male)
-        }
+        binding.switchVoiceGender.text = if (binding.switchVoiceGender.isChecked) "Female" else "Male"
     }
 
     private fun showSettingsDialog() {
@@ -152,9 +180,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             setTextColor(Color.WHITE)
             setHintTextColor(Color.LTGRAY)
         }
+        val currentMode = Prefs.getMode(this)
         AlertDialog.Builder(this)
             .setTitle("Ultron Settings")
-            .setMessage("Gemini API key locally save hogi (SharedPreferences).")
+            .setMessage("Gemini API key local save hoti hai. Mode: $currentMode")
             .setView(input)
             .setPositiveButton("Save") { _, _ ->
                 Prefs.setApiKey(this, input.text?.toString().orEmpty())
@@ -164,9 +193,48 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             .setNeutralButton("Accessibility") { _, _ ->
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
-            .setNegativeButton("Overlay") { _, _ ->
-                toggleOverlay()
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showToolsDialog() {
+        val items = arrayOf(
+            "WiFi settings", "Bluetooth settings", "Location settings", "Hotspot settings",
+            "Airplane settings", "Display settings", "Sound settings", "Accessibility settings",
+            "Toggle torch", "Battery status", "Read screen", "Open overlay"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("System Tools")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> openSettingsPanel("wifi")
+                    1 -> openSettingsPanel("bluetooth")
+                    2 -> openSettingsPanel("location")
+                    3 -> openSettingsPanel("hotspot")
+                    4 -> openSettingsPanel("airplane")
+                    5 -> openSettingsPanel("display")
+                    6 -> openSettingsPanel("sound")
+                    7 -> openSettingsPanel("accessibility")
+                    8 -> toggleTorch(true)
+                    9 -> { val s = getBatteryStatusText(); appendLog("Ultron: $s"); speak(s) }
+                    10 -> doReadScreen()
+                    11 -> toggleOverlay()
+                }
             }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showHistoryDialog() {
+        val text = if (history.isEmpty()) "No history yet." else history.takeLast(30).joinToString("\n") { (role, msg) ->
+            val who = if (role == "user") "You" else "Ultron"
+            "$who: ${msg.take(180)}"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("History")
+            .setMessage(text)
+            .setPositiveButton("Close", null)
+            .setNeutralButton("Clear") { _, _ -> history.clear(); appendLog("System: history cleared.") }
             .show()
     }
 
@@ -174,12 +242,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (!Settings.canDrawOverlays(this)) {
             appendLog("System: Overlay permission chahiye. Settings open kar raha hoon.")
             speak("Overlay permission chahiye.")
-            startActivity(
-                Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName")
-                )
-            )
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             return
         }
         try {
@@ -192,8 +255,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun ensureMicAndListen() {
-        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (granted) startListening() else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
     }
 
@@ -208,7 +270,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {
                         isListening = true
-                        binding.statusText.text = "Listening... (Hindi/Marathi/English/Tamil)"
+                        binding.statusText.text = "Listening... (Hindi/Marathi/English)"
                         binding.btnListen.text = "STOP"
                     }
                     override fun onBeginningOfSpeech() {}
@@ -216,18 +278,17 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     override fun onBufferReceived(buffer: ByteArray?) {}
                     override fun onEndOfSpeech() {
                         isListening = false
-                        binding.btnListen.text = getString(R.string.btn_listen)
+                        binding.btnListen.text = "TAP\nTO TALK"
                     }
                     override fun onError(error: Int) {
                         isListening = false
-                        binding.btnListen.text = getString(R.string.btn_listen)
-                        binding.statusText.text = "Ready. Tap LISTEN or type a command."
-                        val msg = speechErrorMessage(error)
-                        appendLog("STT: $msg")
+                        binding.btnListen.text = "TAP\nTO TALK"
+                        binding.statusText.text = "Ready. Tap to talk."
+                        appendLog("STT: ${speechErrorMessage(error)}")
                     }
                     override fun onResults(results: Bundle?) {
                         isListening = false
-                        binding.btnListen.text = getString(R.string.btn_listen)
+                        binding.btnListen.text = "TAP\nTO TALK"
                         binding.statusText.text = "Processing..."
                         val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         val text = matches?.firstOrNull()?.trim().orEmpty()
@@ -243,21 +304,15 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 })
             }
         }
-
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "hi-IN")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            putExtra(
-                RecognizerIntent.EXTRA_SUPPORTED_LANGUAGES,
-                arrayListOf("hi-IN", "mr-IN", "en-IN", "ta-IN", "en-US")
-            )
+            putExtra(RecognizerIntent.EXTRA_SUPPORTED_LANGUAGES, arrayListOf("hi-IN", "mr-IN", "en-IN", "ta-IN", "en-US"))
         }
-        try {
-            speechRecognizer?.startListening(intent)
-        } catch (e: Exception) {
+        try { speechRecognizer?.startListening(intent) } catch (e: Exception) {
             appendLog("STT error: ${e.message}")
             speak("Mic start nahi ho paya.")
         }
@@ -266,7 +321,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun stopListening() {
         try { speechRecognizer?.stopListening() } catch (_: Exception) {}
         isListening = false
-        binding.btnListen.text = getString(R.string.btn_listen)
+        binding.btnListen.text = "TAP\nTO TALK"
         binding.statusText.text = "Stopped listening."
     }
 
@@ -292,7 +347,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun handleUserCommand(text: String) {
         appendLog("You: $text")
 
-        // Handle voice switch immediately on UI thread
         val t = text.lowercase().trim()
         if ((t.contains("voice") || t.contains("awaaz") || t.contains("आवाज")) && t.contains("female")) {
             binding.switchVoiceGender.isChecked = true
@@ -315,19 +369,20 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     local
                 } else {
                     val logCallback: (String) -> Unit = { line -> runOnUiThread { appendLog(line) } }
+                    val memCtx = "mode=" + Prefs.getMode(this@MainActivity) +
+                        ". memory=" + Prefs.getMemory(this@MainActivity).take(600)
                     GeminiClient.ask(
                         apiKey = apiKey,
                         userText = text,
                         history = historySnapshot,
-                        onLog = logCallback
+                        onLog = logCallback,
+                        memoryContext = memCtx
                     )
                 }
             } catch (e: Exception) {
-                UltronAction(intent = "chat", reply = "Error aaya: ${e.message?.take(80)}")
+                UltronAction(intent = "chat", reply = "Error aaya: ${e.message?.take(120)}")
             }
-            runOnUiThread {
-                executeAction(action, text)
-            }
+            runOnUiThread { executeAction(action, text) }
         }
     }
 
@@ -337,6 +392,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             "youtube_search" -> openYouTubeSearch(action.query.ifBlank { originalText })
             "spotify_search" -> openSpotifySearch(action.query.ifBlank { originalText })
             "whatsapp_msg" -> openWhatsApp(action.phone, action.message)
+            "playstore_search" -> openPlayStoreSearch(action.query.ifBlank { originalText })
+            "playstore_install" -> openPlayStoreInstall(action.query.ifBlank { originalText })
+            "web_research" -> webResearch(action.query.ifBlank { originalText })
             "torch" -> toggleTorch(action.on ?: originalText.contains("on", true) || originalText.contains("chalu", true))
             "volume" -> handleVolume(action)
             "lock_screen" -> doAccessibilityAction("lock")
@@ -348,6 +406,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             "tap_node" -> doTapNode(action.query.ifBlank { originalText })
             "tap" -> doTap(action.x, action.y, action.query)
             "scroll" -> doScroll(action.direction.ifBlank { "down" })
+            "remember" -> rememberValue(action.memoryValue, originalText)
+            "set_mode" -> setModeFromAction(action.mode, originalText)
+            "quick_settings" -> openSettingsPanel(action.settingsPanel)
+            "battery" -> getBatteryStatusText()
+            "multi_step" -> { runMultiStep(action.steps, originalText); "Multi-step agent loop shuru." }
             "chat" -> action.reply.ifBlank { "Haan, main sun raha hoon." }
             else -> action.reply.ifBlank { "Command samajh nahi aaya." }
         }
@@ -357,8 +420,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         appendLog("Ultron: $finalReply")
         history.add("user" to originalText)
         history.add("model" to finalReply)
-        if (history.size > 20) {
-            val keep = history.takeLast(20)
+        if (history.size > 40) {
+            val keep = history.takeLast(40)
             history.clear(); history.addAll(keep)
         }
         speak(finalReply)
@@ -370,31 +433,63 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val t = text.lowercase().trim()
         if (t.isBlank()) return null
 
-        if (t.contains("read screen") || t.contains("screen read") ||
-            t.contains("kya dikh raha") || t.contains("screen par kya")
-        ) {
+        // Explicit multi-step agent commands
+        if ((t.contains("spotify") && (t.contains("play") || t.contains("bajao") || t.contains("chalao"))) ||
+            (t.contains("youtube") && (t.contains("play") || t.contains("bajao") || t.contains("chalao")) && t.contains("search"))) {
+            // let agent loop handle it
+            return UltronAction(intent = "multi_step", query = text, reply = "Agent loop se kar raha hoon.")
+        }
+        if (t.startsWith("agent ") || t.startsWith("loop ")) {
+            return UltronAction(intent = "multi_step", query = text.removePrefix("agent ").removePrefix("loop ").trim(), reply = "Agent loop start.")
+        }
+
+        if (t.startsWith("remember ") || t.startsWith("yaad rakho ") || t.contains("yaad rakh")) {
+            val value = text.replace(Regex("^(remember|yaad rakho)\\s+", RegexOption.IGNORE_CASE), "").trim()
+            return UltronAction(intent = "remember", memoryValue = value.ifEmpty { text }, reply = "Yaad rakh liya.")
+        }
+        if (t.contains("serious mode") || (t.contains("serious") && t.contains("mode"))) {
+            return UltronAction(intent = "set_mode", mode = "serious", reply = "Serious mode on.")
+        }
+        if (t.contains("friendly mode") || (t.contains("friendly") && t.contains("mode")) || t.contains("dost mode")) {
+            return UltronAction(intent = "set_mode", mode = "friendly", reply = "Friendly mode on.")
+        }
+        if (t.contains("normal mode")) {
+            return UltronAction(intent = "set_mode", mode = "normal", reply = "Normal mode on.")
+        }
+        if (t.contains("wifi") && (t.contains("setting") || t.contains("kholo") || t.contains("open"))) {
+            return UltronAction(intent = "quick_settings", settingsPanel = "wifi", reply = "WiFi settings open kar raha hoon.")
+        }
+        if (t.contains("bluetooth") && (t.contains("setting") || t.contains("kholo") || t.contains("open"))) {
+            return UltronAction(intent = "quick_settings", settingsPanel = "bluetooth", reply = "Bluetooth settings open kar raha hoon.")
+        }
+        if ((t.contains("location") || t.contains("gps")) && (t.contains("setting") || t.contains("kholo") || t.contains("open"))) {
+            return UltronAction(intent = "quick_settings", settingsPanel = "location", reply = "Location settings open kar raha hoon.")
+        }
+        if (t.contains("hotspot") && (t.contains("setting") || t.contains("kholo") || t.contains("open"))) {
+            return UltronAction(intent = "quick_settings", settingsPanel = "hotspot", reply = "Hotspot settings open kar raha hoon.")
+        }
+        if (t.contains("airplane")) {
+            return UltronAction(intent = "quick_settings", settingsPanel = "airplane", reply = "Airplane settings open kar raha hoon.")
+        }
+        if (t.contains("accessibility") && (t.contains("setting") || t.contains("kholo") || t.contains("open"))) {
+            return UltronAction(intent = "quick_settings", settingsPanel = "accessibility", reply = "Accessibility settings open kar raha hoon.")
+        }
+
+        if (t.contains("read screen") || t.contains("screen read") || t.contains("kya dikh raha") || t.contains("screen par kya")) {
             return UltronAction(intent = "read_screen", reply = "Screen read kar raha hoon.")
         }
-        if (t.contains("first video") || t.contains("pehla video") ||
-            t.contains("first reel") || t.contains("pehla reel")
-        ) {
+        if (t.contains("first video") || t.contains("pehla video") || t.contains("first reel") || t.contains("pehla reel")) {
             return UltronAction(intent = "tap_node", query = "first video", reply = "Pehla video play kar raha hoon.")
         }
         if (t.startsWith("type ") || t.startsWith("likho ")) {
-            val value = t.replace(Regex("""^(type|likho)\s+""", RegexOption.IGNORE_CASE), "").trim()
-            if (value.isNotEmpty()) {
-                return UltronAction(intent = "type_text", message = value, reply = "Text type kar raha hoon.")
-            }
+            val value = text.replace(Regex("^(type|likho)\\s+", RegexOption.IGNORE_CASE), "").trim()
+            if (value.isNotEmpty()) return UltronAction(intent = "type_text", message = value, reply = "Text type kar raha hoon.")
         }
-        if (t == "back" || t == "peeche" || t == "wapas") {
-            return UltronAction(intent = "back", reply = "Back ja raha hoon.")
-        }
-        if (t == "home" || t == "home karo") {
-            return UltronAction(intent = "home", reply = "Home screen par ja raha hoon.")
-        }
-        if (t == "recents" || t == "recent apps") {
-            return UltronAction(intent = "recents", reply = "Recent apps khol raha hoon.")
-        }
+        if (t == "back" || t == "peeche" || t == "wapas") return UltronAction(intent = "back", reply = "Back ja raha hoon.")
+        if (t == "home" || t == "home karo") return UltronAction(intent = "home", reply = "Home screen par ja raha hoon.")
+        if (t == "recents" || t == "recent apps") return UltronAction(intent = "recents", reply = "Recent apps khol raha hoon.")
+        if (t.contains("niche scroll") || t.contains("neeche scroll") || t == "scroll down" || t == "niche") return UltronAction(intent = "scroll", direction = "down", reply = "Neeche scroll kar raha hoon.")
+        if (t.contains("upar scroll") || t == "scroll up" || t == "upar") return UltronAction(intent = "scroll", direction = "up", reply = "Upar scroll kar raha hoon.")
 
         if (t.contains("torch") || t.contains("flash")) {
             val on = t.contains("on") || t.contains("chalu") || t.contains("jala")
@@ -409,31 +504,33 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 else -> UltronAction(intent = "volume", volumeAction = "get")
             }
         }
-        if (t.contains("battery") || t.contains("charge")) {
-            return UltronAction(intent = "chat", reply = getBatteryStatusText())
-        }
-        if (t.contains("lock screen") || t.contains("phone lock") || t == "lock") {
-            return UltronAction(intent = "lock_screen", reply = "Screen lock kar raha hoon.")
-        }
+        if (t.contains("battery") || t.contains("charge")) return UltronAction(intent = "chat", reply = getBatteryStatusText())
+        if (t.contains("lock screen") || t.contains("phone lock") || t == "lock") return UltronAction(intent = "lock_screen", reply = "Screen lock kar raha hoon.")
         if (t.startsWith("scroll ")) {
-            val dir = when {
-                t.contains("up") -> "up"; t.contains("left") -> "left"; t.contains("right") -> "right"; else -> "down"
-            }
+            val dir = when { t.contains("up") -> "up"; t.contains("left") -> "left"; t.contains("right") -> "right"; else -> "down" }
             return UltronAction(intent = "scroll", direction = dir, reply = "Scroll $dir kar raha hoon.")
         }
-        Regex("""(?:open|kholo|launch|chalao)\s+(.+)""").find(t)?.let {
+        Regex("(?:open|kholo|launch|chalao)\\s+(.+)").find(t)?.let {
             val app = it.groupValues[1].trim()
             if (app.isNotBlank()) return UltronAction(intent = "open_app", app = app, reply = "$app khol raha hoon.")
         }
-        Regex("""youtube\s+(?:pe|par)?\s*(?:search|play|chalao)?\s*(.+)""").find(t)?.let {
+        Regex("youtube\\s+(?:pe|par)?\\s*(?:search|play|chalao)?\\s*(.+)").find(t)?.let {
             val q = it.groupValues[1].trim(); if (q.isNotBlank()) return UltronAction(intent = "youtube_search", query = q)
         }
-        Regex("""spotify\s+(?:pe|par)?\s*(?:search|play|chalao)?\s*(.+)""").find(t)?.let {
+        Regex("spotify\\s+(?:pe|par)?\\s*(?:search|play|chalao)?\\s*(.+)").find(t)?.let {
             val q = it.groupValues[1].trim(); if (q.isNotBlank()) return UltronAction(intent = "spotify_search", query = q)
         }
+        if (t.contains("play store") || t.contains("playstore")) {
+            val q = t.replace(Regex(".*(play\\s*store|playstore)\\s*(pe|par|se|me|mein)?\\s*(search|khojo|dhundo)?"), "").replace(Regex("(install|download|karo|kar do)$"), "").trim()
+            if (t.contains("install") || t.contains("download")) return UltronAction(intent = "playstore_install", query = q.ifBlank { text }, reply = "Play Store install flow chalu kar raha hoon.")
+            return UltronAction(intent = "playstore_search", query = q.ifBlank { text }, reply = "Play Store search kar raha hoon.")
+        }
+        if (t.contains("research") || t.contains("news") || t.contains("khabar") || t.contains("aaj ki") || t.contains("internet par")) {
+            return UltronAction(intent = "web_research", query = text)
+        }
         if (t.contains("whatsapp")) {
-            val phone = Regex("""(\+?\d[\d\s-]{8,}\d)""").find(text)?.groupValues?.get(1).orEmpty()
-            val msg = Regex("""(?:message|msg)\s*[:\-]\s*(.+)$""", RegexOption.IGNORE_CASE).find(text)?.groupValues?.get(1)?.trim().orEmpty()
+            val phone = Regex("(\\+?\\d[\\d\\s-]{8,}\\d)").find(text)?.groupValues?.get(1).orEmpty()
+            val msg = Regex("(?:message|msg)\\s*[:\\-]\\s*(.+)$", RegexOption.IGNORE_CASE).find(text)?.groupValues?.get(1)?.trim().orEmpty()
             return UltronAction(intent = "whatsapp_msg", phone = phone, message = msg)
         }
         return null
@@ -449,12 +546,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val label = ri.loadLabel(pm)?.toString()?.trim().orEmpty()
                 val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
                 if (label.isBlank() || pkg.isBlank()) null else AppInfo(label, pkg)
-            }.distinctBy { it.packageName }
-                .sortedBy { it.label.lowercase(Locale.getDefault()) }
+            }.distinctBy { it.packageName }.sortedBy { it.label.lowercase(Locale.getDefault()) }
             installedApps = apps
-            runOnUiThread {
-                appendLog("System: ${apps.size} installed apps indexed.")
-            }
+            runOnUiThread { appendLog("System: ${apps.size} installed apps indexed.") }
         }
     }
 
@@ -480,214 +574,402 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         return min(99, jaccard + prefix)
     }
 
-    private fun openAnyApp(requested: String): String {
+    private fun findApp(requested: String): AppInfo? {
         val q = requested.replace(Regex("^(open|kholo|launch|chalao)\\s+", RegexOption.IGNORE_CASE), "").trim()
-        if (q.isBlank()) return "Kaunsa app kholna hai?"
-
+        if (q.isBlank()) return null
         val aliases = mapOf(
             "yt" to "youtube", "you tube" to "youtube", "insta" to "instagram", "ig" to "instagram",
             "wp" to "whatsapp", "wa" to "whatsapp", "tg" to "telegram", "playstore" to "play store",
             "gpay" to "google pay", "maps" to "google maps"
         )
         val qNorm = aliases[normalize(q)] ?: normalize(q)
-
-        // Refresh if empty (first run race)
         if (installedApps.isEmpty()) refreshInstalledApps()
-
         var best: AppInfo? = null
         var bestScore = -1
         for (app in installedApps) {
             val score = max(fuzzyScore(qNorm, app.label), fuzzyScore(qNorm, app.packageName.substringAfterLast('.')))
-            if (score > bestScore) {
-                bestScore = score
-                best = app
-            }
+            if (score > bestScore) { bestScore = score; best = app }
         }
-
-        // package contains fallback
         if (best == null || bestScore < 45) {
             val pkgMatch = installedApps.firstOrNull { it.packageName.lowercase(Locale.getDefault()).contains(qNorm.replace(" ", "")) }
             if (pkgMatch != null) { best = pkgMatch; bestScore = 80 }
         }
+        return if (best != null && bestScore >= 40) best else null
+    }
 
-        val chosen = best ?: return "Mujhe '$q' app nahi mila. Installed apps list refresh karke try karo."
-        val launch = packageManager.getLaunchIntentForPackage(chosen.packageName)
-            ?: return "${chosen.label} launch intent nahi mila."
+    private fun openAnyApp(requested: String): String {
+        val q = requested.replace(Regex("^(open|kholo|launch|chalao)\\s+", RegexOption.IGNORE_CASE), "").trim()
+        if (q.isBlank()) return "Kaunsa app kholna hai?"
+        val chosen = findApp(q) ?: return "Mujhe '$q' app nahi mila. Installed apps list refresh karke try karo."
+        val launch = packageManager.getLaunchIntentForPackage(chosen.packageName) ?: return "${chosen.label} launch intent nahi mila."
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         startActivity(launch)
         return "${chosen.label} khol raha hoon."
     }
 
     private fun openYouTubeSearch(query: String): String {
-        val q = query.replace(Regex("^(youtube\\s+(pe|par)?\\s*)", RegexOption.IGNORE_CASE), "").trim()
-        if (q.isBlank()) return openAnyApp("youtube")
-        val url = "https://www.youtube.com/results?search_query=" + Uri.encode(q)
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply { setPackage("com.google.android.youtube") }
-        return try {
-            startActivity(intent)
-            "YouTube par $q search kar raha hoon."
-        } catch (_: Exception) {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-            "YouTube search open kar raha hoon."
+        val q = query.trim().ifBlank { return "YouTube par kya search karna hai?" }
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q)))
+        intent.setPackage("com.google.android.youtube")
+        return try { startActivity(intent); "YouTube par '$q' search kar raha hoon." } catch (_: Exception) {
+            try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q)))); "YouTube browser me khol raha hoon." }
+            catch (e: Exception) { "YouTube open nahi ho paya: ${e.message}" }
         }
     }
 
     private fun openSpotifySearch(query: String): String {
-        val q = query.replace(Regex("^(spotify\\s+(pe|par)?\\s*)", RegexOption.IGNORE_CASE), "").trim()
-        if (q.isBlank()) return openAnyApp("spotify")
-        val encoded = Uri.encode(q)
-        val uriIntent = Intent(Intent.ACTION_VIEW, Uri.parse("spotify:search:$encoded"))
-        return try {
-            startActivity(uriIntent)
-            "Spotify par $q search kar raha hoon."
-        } catch (_: Exception) {
-            try {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://open.spotify.com/search/$encoded")))
-                "Spotify web search open kar raha hoon."
-            } catch (e: Exception) {
-                "Spotify open nahi ho paya: ${e.message}"
-            }
+        val q = query.trim().ifBlank { return "Spotify par kya play karna hai?" }
+        val uri = Uri.parse("spotify:search:" + Uri.encode(q))
+        val intent = Intent(Intent.ACTION_VIEW, uri)
+        return try { startActivity(intent); "Spotify par '$q' search kar raha hoon." } catch (_: Exception) {
+            val web = Intent(Intent.ACTION_VIEW, Uri.parse("https://open.spotify.com/search/" + Uri.encode(q)))
+            return try { startActivity(web); "Spotify web me khol raha hoon." } catch (e: Exception) { "Spotify open nahi ho paya: ${e.message}" }
         }
     }
 
     private fun openWhatsApp(phone: String, message: String): String {
-        val digits = phone.filter { it.isDigit() }
-        val normalized = when {
-            digits.length == 10 -> "91$digits"
-            digits.length > 10 -> digits
-            else -> ""
+        val clean = phone.filter { it.isDigit() || it == '+' }.replace("+", "")
+        return try {
+            val uri = if (clean.isNotBlank()) {
+                Uri.parse("https://api.whatsapp.com/send?phone=$clean&text=" + Uri.encode(message))
+            } else {
+                packageManager.getLaunchIntentForPackage("com.whatsapp")?.let { startActivity(it); return "WhatsApp khol raha hoon." }
+                Uri.parse("https://api.whatsapp.com/send?text=" + Uri.encode(message))
+            }
+            val intent = Intent(Intent.ACTION_VIEW, uri)
+            intent.setPackage("com.whatsapp")
+            startActivity(intent)
+            if (clean.isNotBlank()) "WhatsApp chat khol raha hoon." else "WhatsApp khol raha hoon."
+        } catch (e: Exception) { "WhatsApp open nahi ho paya: ${e.message}" }
+    }
+
+    private fun openPlayStoreSearch(query: String): String {
+        val q = query.trim().ifBlank { return "Play Store par kya search karna hai?" }
+        val uri = Uri.parse("market://search?q=" + Uri.encode(q) + "&c=apps")
+        val intent = Intent(Intent.ACTION_VIEW, uri).setPackage("com.android.vending")
+        return try { startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); "Play Store me '$q' search kar raha hoon." } catch (_: Exception) {
+            try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/search?q=" + Uri.encode(q) + "&c=apps"))); "Play Store web me khol raha hoon." }
+            catch (e: Exception) { "Play Store open nahi ho paya: ${e.message}" }
         }
-        val msg = Uri.encode(message)
-        val url = if (normalized.isNotBlank()) {
-            "https://api.whatsapp.com/send?phone=$normalized&text=$msg"
-        } else {
-            "https://api.whatsapp.com/send?text=$msg"
+    }
+
+    private fun openPlayStoreInstall(query: String): String {
+        val q = query.trim().ifBlank { return "Kaunsa app install karna hai?" }
+        val searchMsg = openPlayStoreSearch(q)
+        appendLog("System: $searchMsg")
+        val svc = UltronAccessibilityService.instance
+        if (svc == null) return "$searchMsg Install button dabane ke liye Accessibility ON karo."
+        // Best-effort install tap (VoxPilot-style step)
+        thread {
+            sleepQuiet(1800)
+            val ok = svc.clickNodeByText("Install", 0) || svc.clickNodeByText("इंस्टॉल करें", 0)
+            runOnUiThread {
+                if (ok) { appendLog("Ultron: Install button tap kar diya."); speak("Install button daba diya.") }
+                else { appendLog("Ultron: Install button nahi mila. Screen par manually confirm kar lo."); speak("Install button nahi mila. Confirm kar lo.") }
+            }
+        }
+        return "$searchMsg Install button dhoondh raha hoon."
+    }
+
+    private fun webResearch(query: String): String {
+        val q = query.trim().ifBlank { return "Kya research karna hai?" }
+        val uri = Uri.parse("https://duckduckgo.com/?q=" + Uri.encode(q))
+        return try { startActivity(Intent(Intent.ACTION_VIEW, uri)); "Web research ke liye results khol raha hoon: $q" }
+        catch (e: Exception) { "Browser open nahi ho paya: ${e.message}" }
+    }
+
+    // ---------- Accessibility / screen control ----------
+    private fun ensureAccessibility(): UltronAccessibilityService? {
+        val svc = UltronAccessibilityService.instance
+        if (svc == null) {
+            appendLog("System: Accessibility OFF. Settings > Accessibility > Ultron Android Automation ON karo.")
+            speak("Accessibility service on karo.")
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+        return svc
+    }
+
+    private fun doAccessibilityAction(name: String): String {
+        val svc = ensureAccessibility() ?: return "Accessibility service on nahi hai."
+        val result = when (name) {
+            "back" -> svc.performAndSnapshot("back") { svc.doBack() }
+            "home" -> svc.performAndSnapshot("home") { svc.doHome() }
+            "recents" -> svc.performAndSnapshot("recents") { svc.doRecents() }
+            "lock" -> svc.performAndSnapshot("lock") { svc.doLockScreen() }
+            "notifications" -> svc.performAndSnapshot("notifications") { svc.doNotifications() }
+            "screenshot" -> svc.performAndSnapshot("screenshot") { svc.doScreenshot() }
+            else -> UltronAccessibilityService.ActionResult(false, "Unknown action: $name")
+        }
+        appendLog(result.snapshot)
+        return result.message
+    }
+
+    private fun doScroll(direction: String): String {
+        val svc = ensureAccessibility() ?: return "Accessibility service on nahi hai."
+        val r = svc.performAndSnapshot("scroll:$direction") { svc.doScroll(direction) }
+        appendLog(r.snapshot)
+        return r.message
+    }
+
+    private fun doTap(x: Int?, y: Int?, label: String): String {
+        val svc = ensureAccessibility() ?: return "Accessibility service on nahi hai."
+        if (x == null || y == null) return "Tap ke liye x,y chahiye."
+        // If coords look like normalized 0-1000 (and caller likely meant grid), support via heuristic: values <=1000 and no huge pixels context is ambiguous.
+        // We treat as pixels unless explicitly normalized by agent loop.
+        val r = svc.performAndSnapshot("tap:$x,$y") { svc.doTapOrClick(x, y, label) }
+        appendLog(r.snapshot)
+        return r.message
+    }
+
+    private fun doTapNode(query: String): String {
+        val svc = ensureAccessibility() ?: return "Accessibility service on nahi hai."
+        val ok = svc.clickNodeByText(query, 0)
+        val snap = svc.snapshotElements()
+        appendLog(snap)
+        return if (ok) "'$query' par tap kar diya." else "'$query' screen par nahi mila."
+    }
+
+    private fun doTypeTextValue(text: String): String {
+        val svc = ensureAccessibility() ?: return "Accessibility service on nahi hai."
+        val ok = svc.doTypeText(text)
+        val snap = svc.snapshotElements()
+        appendLog(snap)
+        return if (ok) "Text type kar diya." else "Focused input field nahi mila."
+    }
+
+    private fun doReadScreen(): String {
+        val svc = UltronAccessibilityService.instance
+        val dump = svc?.snapshotElements(40) ?: "Accessibility service OFF. Enable Ultron Android Automation."
+        binding.logText.text = dump
+        appendLog(dump)
+        speak(if (svc == null) "Accessibility service on nahi hai." else "Screen elements read kar liye.")
+        return if (svc == null) "Accessibility service on nahi hai." else "Screen read ho gaya."
+    }
+
+    private fun extractTypeText(original: String): String {
+        return original.replace(Regex("^(type|likho)\\s+", RegexOption.IGNORE_CASE), "").trim()
+    }
+
+    // ---------- VoxPilot-style step-by-step agent loop ----------
+    private fun runMultiStep(stepsJson: String, originalText: String) {
+        thread {
+            val steps = parseSteps(stepsJson, originalText)
+            if (steps.isEmpty()) {
+                runOnUiThread { appendLog("Agent: no steps to run."); speak("Koi step samajh nahi aaya.") }
+                return@thread
+            }
+            runOnUiThread { appendLog("Agent: ${steps.size} steps planned.") }
+            for ((i, step) in steps.withIndex()) {
+                val idx = i + 1
+                val intent = step.optString("intent", "chat").lowercase(Locale.getDefault())
+                runOnUiThread { binding.statusText.text = "Agent step $idx/${steps.size}: $intent"; appendLog("Agent[$idx]: $intent ${step.optString("app")}${step.optString("query")}${step.optString("text")}") }
+                val ok = executeAgentStep(step, originalText)
+                // After every UI action, report compact element list (VoxPilot-style feedback)
+                val svc = UltronAccessibilityService.instance
+                if (svc != null && intent in setOf("open_app","youtube_search","spotify_search","playstore_search","playstore_install","tap","tap_node","tap_xy","type_text","scroll","back","home","recents")) {
+                    sleepQuiet(900)
+                    val snap = svc.snapshotElements(25)
+                    runOnUiThread { appendLog("Agent[$idx] screen:\n$snap") }
+                }
+                if (!ok) {
+                    runOnUiThread { appendLog("Agent[$idx]: failed, stopping."); speak("Step $idx fail ho gaya.") }
+                    return@thread
+                }
+                sleepQuiet(700)
+            }
+            runOnUiThread { appendLog("Agent: completed."); speak("Kaam ho gaya.") ; binding.statusText.text = "Ready" }
+        }
+    }
+
+    private fun parseSteps(stepsJson: String, originalText: String): List<JSONObject> {
+        // 1) explicit JSON array from Gemini
+        if (stepsJson.trim().startsWith("[")) {
+            try {
+                val arr = JSONArray(stepsJson)
+                val out = ArrayList<JSONObject>()
+                for (i in 0 until arr.length()) { arr.optJSONObject(i)?.let { out.add(it) } }
+                if (out.isNotEmpty()) return out
+            } catch (_: Exception) {}
+        }
+        // 2) build a safe local plan from the command
+        return buildLocalPlan(originalText)
+    }
+
+    private fun buildLocalPlan(text: String): List<JSONObject> {
+        val t = text.lowercase(Locale.getDefault())
+        val steps = ArrayList<JSONObject>()
+        // Spotify: "spotify par X bajao/play"
+        Regex("spotify\\s+(?:pe|par)?\\s*(.+)").find(t)?.let { m ->
+            val q = cleanQuery(m.groupValues[1])
+            if (q.isNotBlank()) {
+                steps.add(JSONObject().put("intent", "spotify_search").put("query", q))
+                steps.add(JSONObject().put("intent", "wait").put("ms", 2000))
+                steps.add(JSONObject().put("intent", "tap_node").put("query", q))
+                return steps
+            }
+        }
+        // YouTube: "youtube pe/par X search/play"
+        Regex("youtube\\s+(?:pe|par)?\\s*(.+)").find(t)?.let { m ->
+            val q = cleanQuery(m.groupValues[1])
+            if (q.isNotBlank()) {
+                steps.add(JSONObject().put("intent", "youtube_search").put("query", q))
+                steps.add(JSONObject().put("intent", "wait").put("ms", 2000))
+                steps.add(JSONObject().put("intent", "tap_node").put("query", "first video"))
+                return steps
+            }
+        }
+        // Play Store install
+        if (t.contains("play store") || t.contains("playstore")) {
+            val q = t.replace(Regex(".*(play\\s*store|playstore)\\s*(pe|par|se|me|mein)?\\s*(search|khojo|dhundo)?"), "").replace(Regex("(install|download|karo|kar do)$"), "").trim()
+            if (q.isNotBlank()) {
+                steps.add(JSONObject().put("intent", "playstore_search").put("query", q))
+                steps.add(JSONObject().put("intent", "wait").put("ms", 2500))
+                if (t.contains("install") || t.contains("download")) steps.add(JSONObject().put("intent", "tap_node").put("query", "Install"))
+                return steps
+            }
+        }
+        // Generic: open app then find/tap
+        Regex("(?:open|kholo)\\s+([a-z0-9 ._-]+?)(?:\\s+and\\s+|\\s+phir\\s+|\\s+then\\s+|$)(.*)").find(t)?.let { m ->
+            val app = m.groupValues[1].trim()
+            val rest = m.groupValues[2].trim()
+            if (app.isNotBlank()) {
+                steps.add(JSONObject().put("intent", "open_app").put("app", app))
+                if (rest.isNotBlank()) {
+                    steps.add(JSONObject().put("intent", "wait").put("ms", 1500))
+                    val tap = Regex("(?:tap|click|dabao)\\s+(.+)").find(rest)?.groupValues?.get(1)?.trim()
+                    val type = Regex("(?:type|likho)\\s+(.+)").find(rest)?.groupValues?.get(1)?.trim()
+                    if (type != null) steps.add(JSONObject().put("intent", "type_text").put("message", type))
+                    if (tap != null) steps.add(JSONObject().put("intent", "tap_node").put("query", tap))
+                }
+                return steps
+            }
+        }
+        return steps
+    }
+
+    private fun cleanQuery(q: String): String {
+        return q.replace(Regex("\\b(play|bajao|chalao|search|karo|kar do|par|pe)\\b", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun executeAgentStep(step: JSONObject, originalText: String): Boolean {
+        val intent = step.optString("intent", "").lowercase(Locale.getDefault())
+        return when (intent) {
+            "wait" -> { sleepQuiet(step.optLong("ms", 1000)); true }
+            "open_app" -> { val r = openAnyApp(step.optString("app", step.optString("query", ""))); runOnUiThread { appendLog("Agent: $r") }; !r.contains("nahi mila") }
+            "youtube_search" -> { val r = openYouTubeSearch(step.optString("query", originalText)); runOnUiThread { appendLog("Agent: $r") }; true }
+            "spotify_search" -> { val r = openSpotifySearch(step.optString("query", originalText)); runOnUiThread { appendLog("Agent: $r") }; true }
+            "playstore_search" -> { val r = openPlayStoreSearch(step.optString("query", originalText)); runOnUiThread { appendLog("Agent: $r") }; true }
+            "playstore_install" -> { val r = openPlayStoreInstall(step.optString("query", originalText)); runOnUiThread { appendLog("Agent: $r") }; true }
+            "tap_node", "find_and_tap", "click_text" -> { val r = doTapNode(step.optString("query", step.optString("text", ""))); runOnUiThread { appendLog("Agent: $r") }; r.contains("tap kar diya") || r.contains("Tapped") }
+            "tap", "tap_xy" -> {
+                val svc = ensureAccessibility() ?: return false
+                val x = if (step.has("x")) step.optInt("x") else null
+                val y = if (step.has("y")) step.optInt("y") else null
+                val norm = step.optBoolean("normalized", false)
+                val res = if (norm && x != null && y != null) svc.tapNormalized(x, y) else svc.performAndSnapshot("tap") { svc.doTapOrClick(x ?: 500, y ?: 500, step.optString("query","")) }
+                runOnUiThread { appendLog("Agent: ${res.message}") }
+                res.ok
+            }
+            "type_text", "type" -> { val r = doTypeTextValue(step.optString("message", step.optString("text", ""))); runOnUiThread { appendLog("Agent: $r") }; r.contains("type kar diya") }
+            "scroll" -> { val r = doScroll(step.optString("direction", "down")); runOnUiThread { appendLog("Agent: $r") }; r.contains("ok") || r.contains("Scroll") }
+            "back" -> { val r = doAccessibilityAction("back"); runOnUiThread { appendLog("Agent: $r") }; true }
+            "home" -> { val r = doAccessibilityAction("home"); runOnUiThread { appendLog("Agent: $r") }; true }
+            "read_screen" -> { val r = doReadScreen(); runOnUiThread { appendLog("Agent: $r") }; true }
+            "open_url" -> { val u = step.optString("url", ""); try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u))); true } catch (_: Exception) { false } }
+            else -> { runOnUiThread { appendLog("Agent: unknown step $intent (skipped)") }; true }
+        }
+    }
+
+    private fun sleepQuiet(ms: Long) { try { Thread.sleep(ms) } catch (_: Exception) {} }
+
+    // ---------- Memory / mode / system panels ----------
+    private fun rememberValue(value: String, original: String): String {
+        val v = (value.ifBlank { original }).trim().take(300)
+        if (v.isBlank()) return "Kya yaad rakhna hai, bolo."
+        val cur = Prefs.getMemory(this)
+        val next = if (cur.isBlank()) v else (cur + " | " + v).take(2000)
+        Prefs.setMemory(this, next)
+        return "Yaad rakh liya."
+    }
+
+    private fun setModeFromAction(modeRaw: String, original: String): String {
+        var mode = modeRaw.lowercase(Locale.getDefault()).trim()
+        if (mode.isBlank()) {
+            val t = original.lowercase(Locale.getDefault())
+            mode = when {
+                t.contains("serious") -> "serious"
+                t.contains("friendly") || t.contains("dost") -> "friendly"
+                else -> "normal"
+            }
+        }
+        Prefs.setMode(this, mode)
+        return when (mode) {
+            "serious" -> "Theek hai. Ab main serious mode me rahunga."
+            "friendly" -> "Done! Ab main friendly mode me rahunga."
+            else -> "Normal mode set."
+        }
+    }
+
+    private fun openSettingsPanel(panelRaw: String): String {
+        val panel = panelRaw.lowercase(Locale.getDefault()).trim()
+        val action = when (panel) {
+            "wifi", "wi-fi" -> Settings.ACTION_WIFI_SETTINGS
+            "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
+            "location", "gps" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+            "hotspot", "tether" -> "android.settings.TETHER_SETTINGS"
+            "airplane" -> Settings.ACTION_AIRPLANE_MODE_SETTINGS
+            "display", "brightness" -> Settings.ACTION_DISPLAY_SETTINGS
+            "sound", "volume" -> Settings.ACTION_SOUND_SETTINGS
+            "accessibility", "a11y" -> Settings.ACTION_ACCESSIBILITY_SETTINGS
+            "apps", "app" -> Settings.ACTION_APPLICATION_SETTINGS
+            "data", "mobile_data" -> Settings.ACTION_DATA_ROAMING_SETTINGS
+            else -> Settings.ACTION_SETTINGS
         }
         return try {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-            when {
-                normalized.isNotBlank() && message.isNotBlank() -> "WhatsApp chat draft open kar raha hoon."
-                normalized.isNotBlank() -> "WhatsApp chat open kar raha hoon."
-                message.isNotBlank() -> "WhatsApp message draft open kar raha hoon."
-                else -> "WhatsApp open kar raha hoon."
-            }
+            val intent = Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            "Settings panel khol raha hoon: ${panel.ifBlank { "main" }}."
         } catch (e: Exception) {
-            "WhatsApp open nahi ho paya: ${e.message}"
+            try { startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); "Settings khol raha hoon." }
+            catch (_: Exception) { "Settings open nahi ho paya: ${e.message}" }
         }
     }
 
     private fun toggleTorch(on: Boolean): String {
         return try {
-            val cam = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-            val cameraId = cam.cameraIdList.firstOrNull() ?: return "Camera not found."
-            cam.setTorchMode(cameraId, on)
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val cameraId = cm.cameraIdList.firstOrNull() ?: return "Camera/torch available nahi hai."
+            cm.setTorchMode(cameraId, on)
             if (on) "Torch on kar diya." else "Torch off kar diya."
         } catch (e: Exception) {
-            "Torch control failed: ${e.message}"
+            "Torch control failed: ${e.message?.take(80)}"
         }
     }
 
     private fun handleVolume(action: UltronAction): String {
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val stream = AudioManager.STREAM_MUSIC
-        val max = am.getStreamMaxVolume(stream)
+        val maxVol = am.getStreamMaxVolume(stream)
         val current = am.getStreamVolume(stream)
-        val newVol = when (action.volumeAction.lowercase()) {
-            "up", "increase", "raise" -> min(max, current + 1)
-            "down", "decrease", "lower" -> max(0, current - 1)
-            "set" -> min(max, max(0, action.volumeLevel ?: current))
-            "get" -> current
-            else -> current
+        val mode = action.volumeAction.lowercase(Locale.getDefault())
+        return when (mode) {
+            "up" -> { val next = min(current + 1, maxVol); am.setStreamVolume(stream, next, 0); "Volume badha diya: $next/$maxVol." }
+            "down" -> { val next = max(current - 1, 0); am.setStreamVolume(stream, next, 0); "Volume kam kar diya: $next/$maxVol." }
+            "set" -> {
+                val level = (action.volumeLevel ?: 7).coerceIn(0, maxVol)
+                am.setStreamVolume(stream, level, 0)
+                "Volume set: $level/$maxVol."
+            }
+            "get", "" -> "Current volume $current/$maxVol."
+            else -> "Current volume $current/$maxVol."
         }
-        if (action.volumeAction.lowercase() != "get") {
-            am.setStreamVolume(stream, newVol, 0)
-        }
-        return "Music volume $newVol/$max."
     }
 
     private fun getBatteryStatusText(): String {
-        val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-        val pct = if (level >= 0 && scale > 0) (level * 100 / scale) else -1
-        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
-        val temp = (intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10f
-        return if (pct >= 0) "Battery $pct% ${if (charging) "charging" else "not charging"}, temperature ${temp}°C." else "Battery status unavailable."
-    }
-
-    private fun doAccessibilityAction(name: String): String {
-        val svc = UltronAccessibilityService.instance
-            ?: return "Accessibility service enabled nahi hai. Settings > Accessibility me Ultron Android Automation ON karo."
-        val ok = when (name) {
-            "back" -> svc.doBack()
-            "home" -> svc.doHome()
-            "recents" -> svc.doRecents()
-            "lock" -> svc.doLockScreen()
-            else -> false
-        }
-        return if (ok) "$name action done." else "$name action failed (Accessibility permission/check)."
-    }
-
-    private fun doTap(x: Int?, y: Int?, label: String = ""): String {
-        val svc = UltronAccessibilityService.instance
-            ?: return "Accessibility service enabled nahi hai."
-        if (x == null || y == null) {
-            if (label.isNotBlank()) return doTapNode(label)
-            return "Tap ke liye x,y coordinates chahiye."
-        }
-        return if (svc.doTapOrClick(x, y, label)) "Tap done." else "Tap failed."
-    }
-
-    private fun doTapNode(query: String): String {
-        val svc = UltronAccessibilityService.instance
-            ?: return "Accessibility service enabled nahi hai."
-        return if (svc.clickNodeByText(query, 0)) {
-            "'$query' item click kar diya."
-        } else {
-            "'$query' item screen par nahi mila."
-        }
-    }
-
-    private fun doReadScreen(): String {
-        val svc = UltronAccessibilityService.instance
-            ?: return "Accessibility service enabled nahi hai."
-        val tree = svc.dumpActiveWindow()
-        appendLog("Screen tree:\n$tree")
-        return "Screen tree read ho gaya (${tree.length} chars). Log dekho."
-    }
-
-    private fun doTypeTextValue(value: String): String {
-        val svc = UltronAccessibilityService.instance
-            ?: return "Accessibility service enabled nahi hai."
-        return if (svc.doTypeText(value)) {
-            "Text '$value' focused field me type kar diya."
-        } else {
-            "Focused editable field nahi mila."
-        }
-    }
-
-    private fun extractTypeText(original: String): String {
-        val match = Regex("""(?:type|likho)\s+(.+)""", RegexOption.IGNORE_CASE).find(original)
-        return match?.groupValues?.get(1)?.trim() ?: original.trim()
-    }
-
-    private fun doScroll(direction: String): String {
-        val svc = UltronAccessibilityService.instance
-            ?: return "Accessibility service enabled nahi hai."
-        return if (svc.doScroll(direction)) "Scroll $direction done." else "Scroll failed."
-    }
-
-    private fun updateAccessibilityStatus() {
-        val enabled = UltronAccessibilityService.isEnabled()
-        binding.accessibilityStatusText.text = if (enabled) {
-            "Accessibility: ON (screen actions ready)"
-        } else {
-            "Accessibility: OFF (tap/scroll/lock need Accessibility ON)"
-        }
-        binding.accessibilityStatusText.setTextColor(
-            ContextCompat.getColor(this, if (enabled) android.R.color.holo_green_light else R.color.ultron_danger)
-        )
+        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        return if (pct >= 0) "Battery $pct% hai." else "Battery status unavailable."
     }
 
     // ---------- TTS ----------
@@ -696,54 +978,63 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (ttsReady) {
             tts?.language = Locale("hi", "IN")
             applyTtsVoice()
-        } else {
-            appendLog("TTS init failed.")
         }
     }
 
     private fun applyTtsVoice() {
         val engine = tts ?: return
-        val female = Prefs.isFemaleVoice(this)
-        engine.setPitch(if (female) 1.05f else 0.86f)
-        engine.setSpeechRate(0.95f)
-        val voices = try { engine.voices } catch (_: Exception) { null }
-        val chosen = pickVoice(voices, female)
-        if (chosen != null) {
-            try { engine.voice = chosen } catch (_: Exception) {}
-        } else {
-            engine.language = if (female) Locale("en", "IN") else Locale("hi", "IN")
-        }
+        val wantFemale = Prefs.isFemaleVoice(this)
+        try {
+            val voices = engine.voices
+            if (voices != null) {
+                val chosen = pickVoice(voices.toList(), wantFemale)
+                if (chosen != null) engine.voice = chosen
+            }
+        } catch (_: Exception) {}
     }
 
-    private fun pickVoice(voices: Set<Voice>?, female: Boolean): Voice? {
-        if (voices.isNullOrEmpty()) return null
-        val preferredLocales = listOf(Locale("hi", "IN"), Locale("mr", "IN"), Locale("en", "IN"), Locale("ta", "IN"), Locale.ENGLISH)
-        val genderHints = if (female) listOf("female", "fema", "woman", "girl") else listOf("male", "man", "boy")
-        val scored = voices.map { v ->
-            var score = 0
-            val name = v.name.lowercase(Locale.getDefault())
+    private fun pickVoice(voices: List<Voice>, wantFemale: Boolean): Voice? {
+        val langMatch = voices.filter { v ->
             val loc = v.locale
-            if (preferredLocales.any { loc.language == it.language && (it.country.isBlank() || loc.country == it.country) }) score += 30
-            if (preferredLocales.any { loc.language == it.language }) score += 10
-            if (genderHints.any { name.contains(it) }) score += 20
-            if (!female && name.contains("hi")) score += 5
-            if (female && name.contains("en-in")) score += 3
-            if (v.isNetworkConnectionRequired) score -= 2
-            score to v
-        }.sortedByDescending { it.first }
-        return scored.firstOrNull()?.second
+            loc.language.equals("hi", true) || loc.language.equals("en", true) || loc.language.equals("mr", true) || loc.language.equals("ta", true)
+        }.ifEmpty { voices }
+        val genderToken = if (wantFemale) "female" else "male"
+        val byName = langMatch.firstOrNull { it.name.lowercase(Locale.getDefault()).contains(genderToken) }
+        if (byName != null) return byName
+        // Heuristic: some engines encode #female/#male
+        val byQuality = langMatch.firstOrNull { it.name.lowercase(Locale.getDefault()).contains(if (wantFemale) "#f" else "#m") }
+        if (byQuality != null) return byQuality
+        return if (wantFemale) langMatch.lastOrNull() else langMatch.firstOrNull()
     }
 
     private fun speak(text: String) {
         if (!ttsReady || text.isBlank()) return
-        val utteranceId = "ultron_${System.currentTimeMillis()}"
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        try {
+            val mode = Prefs.getMode(this)
+            val toSpeak = when (mode) {
+                "serious" -> text
+                "friendly" -> text
+                else -> text
+            }
+            tts?.speak(toSpeak.take(500), TextToSpeech.QUEUE_FLUSH, null, "ultron-utt")
+        } catch (_: Exception) {}
     }
 
+    // ---------- UI/log ----------
     private fun appendLog(line: String) {
-        val current = binding.logText.text?.toString().orEmpty()
-        val newText = if (current.isBlank() || current == "Ultron ready.") line else "$current\n\n$line"
-        binding.logText.text = newText
+        val ts = java.text.SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(java.util.Date())
+        val prev = binding.logText.text?.toString().orEmpty()
+        val next = if (prev.isBlank() || prev == "Ultron ready.") "[$ts] $line" else "$prev\n[$ts] $line"
+        binding.logText.text = next.takeLast(12000)
         binding.logScroll.post { binding.logScroll.fullScroll(android.view.View.FOCUS_DOWN) }
+    }
+
+    private fun updateAccessibilityStatus() {
+        val on = UltronAccessibilityService.isEnabled()
+        binding.accessibilityStatusText.text = if (on) "Accessibility: ON (screen control ready)" else "Accessibility: OFF (tap to open settings)"
+        binding.accessibilityStatusText.setTextColor(if (on) Color.parseColor("#7CFFB2") else Color.parseColor("#FFB86B"))
+        binding.accessibilityStatusText.setOnClickListener {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
     }
 }

@@ -22,6 +22,11 @@ data class UltronAction(
     val direction: String = "",
     val x: Int? = null,
     val y: Int? = null,
+    val mode: String = "",
+    val memoryKey: String = "",
+    val memoryValue: String = "",
+    val steps: String = "",
+    val settingsPanel: String = "",
     val reply: String = ""
 )
 
@@ -54,13 +59,14 @@ object GeminiClient {
     private var workingModel: String? = null
 
     private val systemPrompt = """
-You are Ultron, a multilingual Android voice assistant.
-Understand and reply naturally in Hindi, Hinglish, Marathi, English, or Tamil. Reply in the same language/style as the user. If unclear, use natural conversational Hindi.
-Keep replies short and voice-friendly (1-3 sentences).
+You are Ultron, a smart Android voice assistant.
+Understand mixed Hindi/Marathi/English (Hinglish) commands naturally. Reply in the same style as the user. Default to conversational Hinglish/Hindi when unclear.
+Respect the saved MEMORY and MODE given in context: serious means short, crisp and professional; friendly means warm and casual.
+Keep replies short and voice-friendly (1-2 sentences).
 
 Return ONLY valid JSON with this schema:
 {
-  "intent": "open_app|youtube_search|spotify_search|whatsapp_msg|torch|volume|lock_screen|back|home|recents|read_screen|type_text|tap_node|tap|scroll|chat",
+  "intent": "open_app|youtube_search|spotify_search|whatsapp_msg|playstore_search|playstore_install|web_research|torch|volume|battery|lock_screen|back|home|recents|read_screen|type_text|tap_node|tap|scroll|remember|set_mode|quick_settings|multi_step|chat",
   "app": "app name for open_app else empty",
   "query": "search text for youtube/spotify/chat context else empty",
   "phone": "phone number for whatsapp else empty",
@@ -71,6 +77,11 @@ Return ONLY valid JSON with this schema:
   "direction": "up|down|left|right for scroll else empty",
   "x": number or null for tap,
   "y": number or null for tap,
+  "mode": "serious|friendly|normal or empty",
+  "memory_key": "key for remember else empty",
+  "memory_value": "fact to remember else empty",
+  "settings_panel": "wifi|bluetooth|data|location|hotspot|airplane|display|sound|accessibility|settings else empty",
+  "steps": "JSON array string of ordered actions for multi_step, each with the same fields else empty",
   "reply": "short spoken reply for the user"
 }
 
@@ -87,6 +98,10 @@ Rules:
 - "first video play karo" / tap a named on-screen item => tap_node, put label in query.
 - Tap/click coordinates => tap with x,y.
 - Scroll up/down/left/right (neeche/upar scroll karo) => scroll with direction.
+- "yaad rakho / remember" => remember with memory_value (and memory_key when clear).
+- "serious mode / friendly mode / normal mode" => set_mode with mode.
+- "wifi/bluetooth/data/location/hotspot/airplane settings kholo" => quick_settings with settings_panel.
+- Multi-action command (e.g. "Spotify par Man of Steel bajao") => multi_step with steps as a JSON array string of actions (spotify_search then tap_node with the song name).
 - Normal question/chat => chat with helpful reply.
 - No markdown. JSON only.
 """.trimIndent()
@@ -99,7 +114,8 @@ Rules:
         apiKey: String,
         userText: String,
         history: List<Pair<String, String>>,
-        onLog: ((String) -> Unit)? = null
+        onLog: ((String) -> Unit)? = null,
+        memoryContext: String = ""
     ): UltronAction {
         if (apiKey.isEmpty()) {
             return UltronAction(
@@ -115,7 +131,8 @@ Rules:
             val parts = JSONArray().put(part)
             contents.put(JSONObject().put("role", turn.first).put("parts", parts))
         }
-        val userPart = JSONObject().put("text", userText)
+        val packedText = if (memoryContext.isEmpty()) userText else "[CONTEXT]\n$memoryContext\n[/CONTEXT]\nUser: $userText"
+        val userPart = JSONObject().put("text", packedText)
         val userParts = JSONArray().put(userPart)
         contents.put(JSONObject().put("role", "user").put("parts", userParts))
 
@@ -354,6 +371,14 @@ Rules:
                 direction = valueOr(o, "direction", ""),
                 x = if (o.isNull("x")) null else o.optInt("x"),
                 y = if (o.isNull("y")) null else o.optInt("y"),
+                mode = valueOr(o, "mode", ""),
+                memoryKey = valueOr(o, "memory_key", ""),
+                memoryValue = valueOr(o, "memory_value", ""),
+                steps = if (o.isNull("steps")) "" else {
+                    val stepsVal = o.opt("steps")
+                    if (stepsVal is org.json.JSONArray) stepsVal.toString() else valueOr(o, "steps", "")
+                },
+                settingsPanel = valueOr(o, "settings_panel", ""),
                 reply = valueOr(o, "reply", "Theek hai.")
             )
         } catch (_: Exception) {

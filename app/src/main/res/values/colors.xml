@@ -1,11 +1,16 @@
 <resources>
-    <color name="ultron_bg">#0B1220</color>
-    <color name="ultron_card">#121B2E</color>
-    <color name="ultron_accent">#00E5FF</color>
-    <color name="ultron_accent_soft">#1A00E5FF</color>
-    <color name="ultron_text">#E6F1FF</color>
-    <color name="ultron_text_muted">#9FB3C8</color>
+    <color name="ultron_bg">#0A0612</color>
+    <color name="ultron_bg_2">#120A1F</color>
+    <color name="ultron_card">#171129</color>
+    <color name="ultron_card_2">#1E1633</color>
+    <color name="ultron_accent">#B06CFF</color>
+    <color name="ultron_accent_bright">#D08CFF</color>
+    <color name="ultron_accent_soft">#33B06CFF</color>
+    <color name="ultron_neon">#C77DFF</color>
+    <color name="ultron_text">#F3ECFF</color>
+    <color name="ultron_text_muted">#A89BC2</color>
     <color name="ultron_danger">#FF5C7A</color>
+    <color name="ultron_success">#7CFFB2</color>
     <color name="white">#FFFFFF</color>
     <color name="black">#000000</color>
 </resources>

@@ -74,6 +74,15 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_service_config" />
         </service>
+
+        <receiver
+            android:name=".CommandReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.ultron.app.CMD" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

@@ -12,7 +12,8 @@ import android.util.Log
  */
 class CommandReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        val action = (intent?.getStringExtra("action") ?: "").trim().lowercase()
+        val i = intent ?: return
+        val action = (i.getStringExtra("action") ?: "").trim().lowercase()
         val svc = UltronAccessibilityService.instance
         Log.i("UltronCmd", "action=$action")
 
@@ -59,16 +60,16 @@ class CommandReceiver : BroadcastReceiver() {
                 if (r.ok) okWith(r.message, r.snapshot) else err(r.message)
             }
             "scroll" -> {
-                val dir = intent.getStringExtra("direction") ?: intent.getStringExtra("text") ?: "down"
+                val dir = i.getStringExtra("direction") ?: i.getStringExtra("text") ?: "down"
                 val r = svc.performAndSnapshot("scroll:$dir") { svc.doScroll(dir) }
                 if (r.ok) okWith(r.message, r.snapshot) else err(r.message + "\n" + r.snapshot)
             }
             "tap", "tap_xy", "click" -> {
-                val xRaw = intent.getStringExtra("x")
-                val yRaw = intent.getStringExtra("y")
-                val normalized = intent.getStringExtra("normalized")?.lowercase() == "true" ||
+                val xRaw = i.getStringExtra("x")
+                val yRaw = i.getStringExtra("y")
+                val normalized = i.getStringExtra("normalized")?.lowercase() == "true" ||
                     ((xRaw?.toIntOrNull() ?: -1) in 0..1000 && (yRaw?.toIntOrNull() ?: -1) in 0..1000 &&
-                        (intent.getStringExtra("space")?.lowercase() == "norm" || intent.getStringExtra("space")?.lowercase() == "1000"))
+                        (i.getStringExtra("space")?.lowercase() == "norm" || i.getStringExtra("space")?.lowercase() == "1000"))
                 if (normalized && xRaw != null && yRaw != null) {
                     val r = svc.tapNormalized(xRaw.toIntOrNull() ?: 0, yRaw.toIntOrNull() ?: 0)
                     if (r.ok) okWith(r.message, r.snapshot) else err(r.message + "\n" + r.snapshot)
@@ -77,14 +78,14 @@ class CommandReceiver : BroadcastReceiver() {
                 val x = parseCoord(xRaw, svc.screenWidth())
                 val y = parseCoord(yRaw, svc.screenHeight())
                 if (x == null || y == null) { err("tap needs x,y (pixels or % or normalized 0-1000 with space=norm)"); return }
-                val label = intent.getStringExtra("label") ?: intent.getStringExtra("text") ?: ""
+                val label = i.getStringExtra("label") ?: i.getStringExtra("text") ?: ""
                 val r = svc.performAndSnapshot("tap:$x,$y") { svc.doTapOrClick(x, y, label) }
                 if (r.ok) okWith(r.message, r.snapshot) else err(r.message + "\n" + r.snapshot)
             }
             "tap_text", "find_and_tap", "click_text" -> {
-                val text = intent.getStringExtra("text")
-                    ?: intent.getStringExtra("query")
-                    ?: intent.getStringExtra("label")
+                val text = i.getStringExtra("text")
+                    ?: i.getStringExtra("query")
+                    ?: i.getStringExtra("label")
                     ?: ""
                 if (text.isBlank()) { err("tap_text needs text"); return }
                 val okTap = svc.clickNodeByText(text, 0)
@@ -92,7 +93,7 @@ class CommandReceiver : BroadcastReceiver() {
                 if (okTap) okWith("tapped:$text", snap) else err("text not found:$text\n$snap")
             }
             "type", "type_text", "input_text" -> {
-                val text = intent.getStringExtra("text") ?: ""
+                val text = i.getStringExtra("text") ?: ""
                 if (text.isBlank()) { err("type_text needs text"); return }
                 val okType = svc.doTypeText(text)
                 val snap = svc.snapshotElements()
@@ -103,7 +104,7 @@ class CommandReceiver : BroadcastReceiver() {
                 resultData = "ok:" + dump.take(900)
             }
             "open_app" -> {
-                val pkg = intent.getStringExtra("package") ?: ""
+                val pkg = i.getStringExtra("package") ?: ""
                 if (pkg.isBlank()) { err("open_app needs package"); return }
                 if (UltronAccessibilityService.isBlockedPackage(pkg)) { err("blocked sensitive package:$pkg"); return }
                 val launch = context.packageManager.getLaunchIntentForPackage(pkg)

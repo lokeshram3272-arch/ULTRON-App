@@ -36,9 +36,16 @@ class UltronOverlayService : Service() {
         const val ACTION_LISTEN_REQUEST = "com.ultron.app.OVERLAY_LISTEN_REQUEST"
         const val ACTION_SCREEN_READ = "com.ultron.app.OVERLAY_SCREEN_READ"
         const val ACTION_OVERLAY_COMMAND = "com.ultron.app.OVERLAY_COMMAND"
+        const val ACTION_START_BACKGROUND_LISTEN = "com.ultron.app.START_BACKGROUND_LISTEN"
+        const val ACTION_LISTEN_STATE = "com.ultron.app.LISTEN_STATE"
+        const val ACTION_MUTE = "com.ultron.app.ACTION_MUTE"
+        const val ACTION_UNMUTE = "com.ultron.app.ACTION_UNMUTE"
+        const val ACTION_PAUSE = "com.ultron.app.ACTION_PAUSE"
+        const val ACTION_RESUME = "com.ultron.app.ACTION_RESUME"
         const val EXTRA_COMMAND = "command"
         const val EXTRA_MUTED = "muted"
         const val EXTRA_PAUSED = "paused"
+        const val EXTRA_SHOW_OVERLAY = "show_overlay"
 
         private const val CHANNEL_ID = "ultron_overlay"
         private const val NOTIF_ID = 2201
@@ -54,6 +61,7 @@ class UltronOverlayService : Service() {
     private var muteBtn: Button? = null
     private var pauseBtn: Button? = null
     private var panelVisible = false
+    private var overlayEnabled = false
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening = false
@@ -75,27 +83,35 @@ class UltronOverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        if (!Settings.canDrawOverlays(this)) {
-            stopSelf()
-            return
-        }
         startForegroundWithNotification()
-        addOverlay()
         try {
             val filter = IntentFilter().apply { addAction(ACTION_READ_REQUEST) }
             if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
             else @Suppress("DEPRECATION") registerReceiver(receiver, filter)
         } catch (_: Exception) {
         }
-        showResult("Overlay active. Leave app and use Tap-to-Talk anytime.")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val showOverlay = intent?.getBooleanExtra(EXTRA_SHOW_OVERLAY, false) ?: false
         when (intent?.action) {
-            "STOP" -> { stopListening(); stopSelf(); return START_NOT_STICKY }
-            "MUTE" -> { muted = !muted; updateControlUi(); showResult(if (muted) "Muted." else "Unmuted.") }
-            "PAUSE" -> { paused = !paused; if (paused) stopListening(); updateControlUi(); showResult(if (paused) "Paused." else "Resumed.") }
-            "LISTEN" -> { paused = false; startListening() }
+            "STOP", "END" -> { stopListening(); stopSelf(); return START_NOT_STICKY }
+            "MUTE", ACTION_MUTE -> { muted = true; stopListening(); updateControlUi(); publishState(); showResult("Muted.") }
+            "UNMUTE", ACTION_UNMUTE -> { muted = false; paused = false; updateControlUi(); publishState(); startListening(); showResult("Unmuted. Listening...") }
+            "PAUSE", ACTION_PAUSE -> { paused = true; stopListening(); updateControlUi(); publishState(); showResult("Paused.") }
+            "RESUME", ACTION_RESUME -> { paused = false; muted = false; updateControlUi(); publishState(); startListening(); showResult("Resumed.") }
+            "LISTEN" -> { paused = false; muted = false; ensureOverlay(showOverlay); startListening() }
+            ACTION_START_BACKGROUND_LISTEN -> {
+                ensureOverlay(showOverlay)
+                paused = false
+                muted = false
+                startListening()
+            }
+            ACTION_READ_REQUEST -> readScreen()
+            else -> {
+                // Default: background listen mode, no floating popup window.
+                ensureOverlay(showOverlay)
+            }
         }
         return START_STICKY
     }
@@ -112,11 +128,11 @@ class UltronOverlayService : Service() {
     private fun startForegroundWithNotification() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(CHANNEL_ID, "Ultron Overlay", NotificationManager.IMPORTANCE_LOW)
-            ch.description = "Keeps Ultron floating overlay active"
+            val ch = NotificationChannel(CHANNEL_ID, "Ultron Voice", NotificationManager.IMPORTANCE_LOW)
+            ch.description = "Keeps Ultron listening in background"
             nm.createNotificationChannel(ch)
         }
-        val openIntent = Intent(this, MainActivity::class.java)
+        val openIntent = Intent(this, VoiceCallActivity::class.java)
         val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE else PendingIntent.FLAG_UPDATE_CURRENT
         val openPi = PendingIntent.getActivity(this, 1, openIntent, piFlags)
 
@@ -131,16 +147,36 @@ class UltronOverlayService : Service() {
 
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("Ultron overlay active")
-            .setContentText("Tap bubble to talk/control. Keeps listening if you leave this screen.")
+            .setContentTitle("Ultron is active")
+            .setContentText(if (muted) "Muted" else "Listening in background. Tap to open call mode.")
             .setContentIntent(openPi)
             .setOngoing(true)
-            .addAction(0, "Listen", actionPending("LISTEN", 2))
-            .addAction(0, "Mute", actionPending("MUTE", 3))
-            .addAction(0, "Pause", actionPending("PAUSE", 4))
+            .addAction(0, if (muted) "Unmute" else "Mute", actionPending(if (muted) ACTION_UNMUTE else ACTION_MUTE, 3))
             .addAction(0, "End", actionPending("STOP", 5))
             .build()
         startForeground(NOTIF_ID, notif)
+    }
+
+    private fun ensureOverlay(show: Boolean) {
+        if (!show || overlayEnabled) return
+        if (!Settings.canDrawOverlays(this)) {
+            // No overlay permission: continue as background-only (no popup). This is intentional.
+            publishState()
+            return
+        }
+        addOverlay()
+        overlayEnabled = true
+    }
+
+    private fun publishState(heard: String = "") {
+        val b = Intent(ACTION_LISTEN_STATE).setPackage(packageName)
+        b.putExtra("listening", isListening)
+        b.putExtra("muted", muted)
+        b.putExtra("paused", paused)
+        b.putExtra("heard", heard)
+        sendBroadcast(b)
+        // refresh notification text
+        try { startForegroundWithNotification() } catch (_: Exception) {}
     }
 
     private fun addOverlay() {
@@ -252,12 +288,13 @@ class UltronOverlayService : Service() {
                 paused -> "Paused"
                 muted -> "Muted"
                 isListening -> "Listening..."
-                else -> "Overlay active"
+                else -> "Ultron active"
             }
         }
         val broadcast = Intent(ACTION_SCREEN_READ).setPackage(packageName)
         broadcast.putExtra("text", text)
         sendBroadcast(broadcast)
+        publishState()
     }
 
     private fun readScreen() {
@@ -281,8 +318,8 @@ class UltronOverlayService : Service() {
     }
 
     private fun startListening() {
-        if (muted) { showResult("Muted. Unmute first."); return }
-        if (paused) { paused = false }
+        if (muted) { publishState(); showResult("Muted. Unmute first."); return }
+        if (paused) { publishState(); return }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             showResult("Speech recognizer not available.")
             return
@@ -292,16 +329,15 @@ class UltronOverlayService : Service() {
                 if (speechRecognizer == null) {
                     speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
                     speechRecognizer?.setRecognitionListener(object : RecognitionListener {
-                        override fun onReadyForSpeech(params: Bundle?) { isListening = true; updateControlUi(); showResult("Listening...") }
+                        override fun onReadyForSpeech(params: Bundle?) { isListening = true; updateControlUi(); publishState() }
                         override fun onBeginningOfSpeech() {}
                         override fun onRmsChanged(rmsdB: Float) {}
                         override fun onBufferReceived(buffer: ByteArray?) {}
-                        override fun onEndOfSpeech() { isListening = false; updateControlUi() }
+                        override fun onEndOfSpeech() { isListening = false; updateControlUi(); publishState() }
                         override fun onError(error: Int) {
                             isListening = false
                             updateControlUi()
-                            val msg = "STT error: $error"
-                            statusText?.text = msg
+                            publishState()
                             if (keepListening && !paused && !muted) handler.postDelayed({ startListening() }, 900)
                         }
                         override fun onResults(results: Bundle?) {
@@ -310,10 +346,11 @@ class UltronOverlayService : Service() {
                             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             val text = matches?.firstOrNull()?.trim().orEmpty()
                             if (text.isNotBlank()) {
+                                publishState(text)
                                 showResult("Heard: $text")
                                 dispatchCommand(text)
                             } else {
-                                showResult("Kuch suna nahi.")
+                                publishState()
                             }
                             if (keepListening && !paused && !muted) handler.postDelayed({ startListening() }, 700)
                         }
@@ -332,10 +369,12 @@ class UltronOverlayService : Service() {
                 speechRecognizer?.startListening(intent)
                 isListening = true
                 updateControlUi()
+                publishState()
             } catch (e: Exception) {
                 isListening = false
                 showResult("Mic start failed: ${e.message}")
                 updateControlUi()
+                publishState()
             }
         }
     }
@@ -346,6 +385,7 @@ class UltronOverlayService : Service() {
         try { speechRecognizer?.cancel() } catch (_: Exception) {}
         isListening = false
         updateControlUi()
+        publishState()
     }
 
     private fun dispatchCommand(text: String) {

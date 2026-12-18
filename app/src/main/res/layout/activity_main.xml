@@ -291,12 +291,30 @@
     <com.google.android.material.bottomnavigation.BottomNavigationView
         android:id="@+id/bottomNav"
         android:layout_width="0dp"
-        android:layout_height="wrap_content"
+        android:layout_height="72dp"
         android:background="@color/ultron_card"
         app:itemIconTint="@color/ultron_accent_bright"
         app:itemTextColor="@color/ultron_text_muted"
+        app:labelVisibilityMode="labeled"
         app:menu="@menu/bottom_nav_menu"
         app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent" />
+
+    <com.google.android.material.floatingactionbutton.FloatingActionButton
+        android:id="@+id/fabCallOrb"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="28dp"
+        android:contentDescription="Call Ultron"
+        android:src="@android:drawable/ic_btn_speak_now"
+        app:backgroundTint="@color/ultron_accent"
+        app:tint="@color/white"
+        app:fabCustomSize="72dp"
+        app:maxImageSize="34dp"
+        app:elevation="10dp"
+        app:borderWidth="0dp"
+        app:layout_constraintBottom_toBottomOf="@id/bottomNav"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent" />
 

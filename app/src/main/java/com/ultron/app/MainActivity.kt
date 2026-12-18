@@ -167,6 +167,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         binding.btnSettings.setOnClickListener { showSettingsDialog() }
         binding.btnReadScreen.setOnClickListener { doReadScreen() }
         binding.btnOverlay.setOnClickListener { toggleOverlay() }
+        binding.fabCallOrb.setOnClickListener { openVoiceCallMode() }
         binding.btnListen.setOnClickListener {
             if (isListening) stopListening() else ensureMicAndListen()
         }
@@ -207,21 +208,40 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun showSettingsDialog() {
-        val input = EditText(this).apply {
-            setText(Prefs.getApiKey(this@MainActivity))
-            hint = "Enter GEMINI_API_KEY"
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.LTGRAY)
+        val container = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(40, 20, 40, 0)
         }
+        val apiInput = EditText(this).apply {
+            setText(Prefs.getApiKey(this@MainActivity))
+            hint = "Gemini API key"
+            setTextColor(Color.WHITE); setHintTextColor(Color.LTGRAY)
+        }
+        val ttsProviderInput = EditText(this).apply {
+            setText(Prefs.getTtsCloudProvider(this@MainActivity))
+            hint = "TTS provider (none/openai/elevenlabs/gemini)"
+            setTextColor(Color.WHITE); setHintTextColor(Color.LTGRAY)
+        }
+        val ttsKeyInput = EditText(this).apply {
+            setText(Prefs.getTtsCloudKey(this@MainActivity))
+            hint = "Optional cloud TTS API key (future hook)"
+            setTextColor(Color.WHITE); setHintTextColor(Color.LTGRAY)
+        }
+        container.addView(apiInput)
+        container.addView(ttsProviderInput)
+        container.addView(ttsKeyInput)
         val currentMode = Prefs.getMode(this)
         AlertDialog.Builder(this)
             .setTitle("Ultron Settings")
-            .setMessage("Gemini API key local save hoti hai. Mode: $currentMode")
-            .setView(input)
+            .setMessage("Mode: $currentMode. Keys are saved locally on device.")
+            .setView(container)
             .setPositiveButton("Save") { _, _ ->
-                Prefs.setApiKey(this, input.text?.toString().orEmpty())
-                appendLog("System: API key saved locally.")
-                speak("API key save ho gayi.")
+                Prefs.setApiKey(this, apiInput.text?.toString().orEmpty())
+                Prefs.setTtsCloudProvider(this, ttsProviderInput.text?.toString().orEmpty().ifBlank { "none" })
+                Prefs.setTtsCloudKey(this, ttsKeyInput.text?.toString().orEmpty())
+                appendLog("System: settings saved locally.")
+                speak("Settings save ho gayi.")
+                applyTtsVoice()
             }
             .setNeutralButton("Accessibility") { _, _ ->
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -271,24 +291,35 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             .show()
     }
 
+    private fun openVoiceCallMode() {
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+        startActivity(Intent(this, VoiceCallActivity::class.java))
+    }
+
     private fun toggleOverlay() {
-        if (!Settings.canDrawOverlays(this)) {
-            appendLog("System: Overlay permission chahiye. Settings open kar raha hoon.")
-            speak("Overlay permission chahiye.")
-            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+        // Background listening without floating popup window (notification only).
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
         try {
-            val svcIntent = Intent(this, UltronOverlayService::class.java)
+            val svcIntent = Intent(this, UltronOverlayService::class.java).apply {
+                action = UltronOverlayService.ACTION_START_BACKGROUND_LISTEN
+                putExtra(UltronOverlayService.EXTRA_SHOW_OVERLAY, false)
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(svcIntent)
             } else {
                 startService(svcIntent)
             }
-            appendLog("System: Floating Ultron overlay started (background mode). Tap bubble to Listen/Mute/Pause/End.")
-            speak("Floating overlay chal gaya. Ab app ke bahar bhi use kar sakte ho.")
+            appendLog("System: Background listening started (notification only, no floating window).")
+            speak("Background listening on hai. App minimize kar sakte ho.")
         } catch (e: Exception) {
-            appendLog("System: Overlay start failed: ${e.message}")
+            appendLog("System: Background start failed: ${e.message}")
         }
     }
 
@@ -1116,38 +1147,70 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val engine = tts ?: return
         val wantFemale = Prefs.isFemaleVoice(this)
         try {
+            // More natural, less robotic defaults.
+            engine.setSpeechRate(0.98f)
+            engine.setPitch(if (wantFemale) 1.02f else 0.98f)
             val voices = engine.voices
             if (voices != null) {
-                val chosen = pickVoice(voices.toList(), wantFemale)
-                if (chosen != null) engine.voice = chosen
+                val chosen = pickBestNaturalVoice(voices.toList(), wantFemale)
+                if (chosen != null) {
+                    engine.voice = chosen
+                    try { engine.language = chosen.locale } catch (_: Exception) {}
+                } else {
+                    engine.language = Locale("hi", "IN")
+                }
+            } else {
+                engine.language = Locale("hi", "IN")
             }
         } catch (_: Exception) {}
     }
 
-    private fun pickVoice(voices: List<Voice>, wantFemale: Boolean): Voice? {
-        val langMatch = voices.filter { v ->
-            val loc = v.locale
-            loc.language.equals("hi", true) || loc.language.equals("en", true) || loc.language.equals("mr", true) || loc.language.equals("ta", true)
-        }.ifEmpty { voices }
+    private fun pickBestNaturalVoice(voices: List<Voice>, wantFemale: Boolean): Voice? {
+        if (voices.isEmpty()) return null
         val genderToken = if (wantFemale) "female" else "male"
-        val byName = langMatch.firstOrNull { it.name.lowercase(Locale.getDefault()).contains(genderToken) }
-        if (byName != null) return byName
-        // Heuristic: some engines encode #female/#male
-        val byQuality = langMatch.firstOrNull { it.name.lowercase(Locale.getDefault()).contains(if (wantFemale) "#f" else "#m") }
-        if (byQuality != null) return byQuality
-        return if (wantFemale) langMatch.lastOrNull() else langMatch.firstOrNull()
+        val oppToken = if (wantFemale) "male" else "female"
+        fun score(v: Voice): Int {
+            val name = (v.name ?: "").lowercase(Locale.getDefault())
+            val loc = v.locale
+            val lang = (loc.language ?: "").lowercase(Locale.getDefault())
+            val country = (loc.country ?: "").lowercase(Locale.getDefault())
+            var s = 0
+            // Prefer Indian English/Hindi/Marathi for this assistant.
+            if (lang == "en" && country == "in") s += 120
+            if (lang == "hi") s += 110
+            if (lang == "mr") s += 80
+            if (lang == "en") s += 40
+            // Prefer high quality / network (neural) voices when available.
+            if (v.quality >= Voice.QUALITY_VERY_HIGH) s += 80
+            else if (v.quality >= Voice.QUALITY_HIGH) s += 50
+            if (!v.isNetworkConnectionRequired) s += 5 else s += 35 // network voices are often more natural
+            if (v.latency <= Voice.LATENCY_LOW) s += 10
+            // Gender hint from name/features.
+            val feats = (v.features?.joinToString(" ") ?: "").lowercase(Locale.getDefault())
+            if (name.contains(genderToken) || feats.contains(genderToken) || name.contains(if (wantFemale) "#female" else "#male")) s += 70
+            if (name.contains(oppToken) || feats.contains(oppToken)) s -= 40
+            // Prefer Google/neural sounding names.
+            if (name.contains("google")) s += 20
+            if (name.contains("neural") || name.contains("wavenet") || name.contains("natural")) s += 35
+            if (name.contains("legacy") || name.contains("espeak")) s -= 30
+            return s
+        }
+        return voices.maxByOrNull { score(it) }
     }
 
     private fun speak(text: String) {
         if (!ttsReady || text.isBlank()) return
+        val clean = text.trim().take(500)
+        // Optional hook: if user configured a cloud TTS key later, route here.
+        val provider = Prefs.getTtsCloudProvider(this)
+        val cloudKey = Prefs.getTtsCloudKey(this)
+        if (provider != "none" && cloudKey.isNotBlank()) {
+            // Cloud TTS hook placeholder: currently falls back to local high-quality device TTS.
+            // (Keeps build safe/offline; provider can be wired when key is supplied.)
+            appendLog("TTS: cloud provider '$provider' configured (hook). Using best local neural voice for now.")
+        }
         try {
-            val mode = Prefs.getMode(this)
-            val toSpeak = when (mode) {
-                "serious" -> text
-                "friendly" -> text
-                else -> text
-            }
-            tts?.speak(toSpeak.take(500), TextToSpeech.QUEUE_FLUSH, null, "ultron-utt")
+            tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "ultron-utt")
         } catch (_: Exception) {}
     }
 

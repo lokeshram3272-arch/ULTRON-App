@@ -59,6 +59,13 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".VoiceCallActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.UltronApp" />
+
         <service
             android:name=".UltronOverlayService"
             android:enabled="true"

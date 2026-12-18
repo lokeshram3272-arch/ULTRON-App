@@ -21,19 +21,29 @@
 
     <LinearLayout
         android:id="@+id/overlayPanel"
-        android:layout_width="240dp"
+        android:layout_width="260dp"
         android:layout_height="wrap_content"
         android:layout_marginTop="6dp"
         android:orientation="vertical"
         android:visibility="gone">
 
         <TextView
+            android:id="@+id/overlayTitle"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="@string/overlay_title"
             android:textColor="@color/ultron_accent"
             android:textSize="13sp"
             android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/overlayStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="Ready. Tap Listen."
+            android:textColor="@color/ultron_text_muted"
+            android:textSize="11sp" />
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -55,6 +65,36 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:text="@string/overlay_read"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnOverlayMute"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Mute"
+                android:textSize="11sp" />
+
+            <Button
+                android:id="@+id/btnOverlayPause"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Pause"
+                android:textSize="11sp" />
+
+            <Button
+                android:id="@+id/btnOverlayEnd"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="End"
                 android:textSize="11sp" />
         </LinearLayout>
 

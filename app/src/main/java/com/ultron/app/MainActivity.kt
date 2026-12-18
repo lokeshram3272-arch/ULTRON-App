@@ -54,13 +54,21 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent == null) return
             val action = intent.action ?: return
-            if (action == UltronOverlayService.ACTION_LISTEN_REQUEST) {
-                ensureMicAndListen()
-            } else if (action == UltronOverlayService.ACTION_SCREEN_READ) {
-                val text = intent.getStringExtra("text") ?: ""
-                if (text.isNotBlank()) {
-                    appendLog("Screen: $text")
-                    speak(text.take(180))
+            when (action) {
+                UltronOverlayService.ACTION_LISTEN_REQUEST -> ensureMicAndListen()
+                UltronOverlayService.ACTION_SCREEN_READ -> {
+                    val text = intent.getStringExtra("text") ?: ""
+                    if (text.isNotBlank()) {
+                        appendLog("Screen: $text")
+                        speak(text.take(180))
+                    }
+                }
+                UltronOverlayService.ACTION_OVERLAY_COMMAND -> {
+                    val cmd = intent.getStringExtra(UltronOverlayService.EXTRA_COMMAND)?.trim().orEmpty()
+                    if (cmd.isNotBlank()) {
+                        appendLog("Overlay: $cmd")
+                        handleUserCommand(cmd)
+                    }
                 }
             }
         }
@@ -93,9 +101,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     override fun onResume() {
         super.onResume()
         updateAccessibilityStatus()
-        val filter = IntentFilter()
-        filter.addAction(UltronOverlayService.ACTION_LISTEN_REQUEST)
-        filter.addAction(UltronOverlayService.ACTION_SCREEN_READ)
+        val filter = IntentFilter().apply {
+            addAction(UltronOverlayService.ACTION_LISTEN_REQUEST)
+            addAction(UltronOverlayService.ACTION_SCREEN_READ)
+            addAction(UltronOverlayService.ACTION_OVERLAY_COMMAND)
+        }
         try {
             if (Build.VERSION.SDK_INT >= 33) {
                 registerReceiver(overlayReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -105,11 +115,34 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
         } catch (_: Exception) {
         }
+        handleOverlayCommandIntent(intent)
     }
 
     override fun onPause() {
         try { unregisterReceiver(overlayReceiver) } catch (_: Exception) {}
         super.onPause()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOverlayCommandIntent(intent)
+    }
+
+    @Volatile private var lastOverlayCommand: String = ""
+    @Volatile private var lastOverlayCommandAt: Long = 0L
+
+    private fun handleOverlayCommandIntent(intent: Intent?) {
+        val cmd = intent?.getStringExtra(UltronOverlayService.EXTRA_COMMAND)?.trim().orEmpty()
+        if (cmd.isNotEmpty()) {
+            val now = System.currentTimeMillis()
+            if (cmd == lastOverlayCommand && (now - lastOverlayCommandAt) < 3000) return
+            lastOverlayCommand = cmd
+            lastOverlayCommandAt = now
+            intent?.removeExtra(UltronOverlayService.EXTRA_COMMAND)
+            appendLog("Overlay: $cmd")
+            handleUserCommand(cmd)
+        }
     }
 
     override fun onDestroy() {
@@ -246,9 +279,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             return
         }
         try {
-            startService(Intent(this, UltronOverlayService::class.java))
-            appendLog("System: Floating Ultron overlay started.")
-            speak("Floating overlay chal gaya.")
+            val svcIntent = Intent(this, UltronOverlayService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(svcIntent)
+            } else {
+                startService(svcIntent)
+            }
+            appendLog("System: Floating Ultron overlay started (background mode). Tap bubble to Listen/Mute/Pause/End.")
+            speak("Floating overlay chal gaya. Ab app ke bahar bhi use kar sakte ho.")
         } catch (e: Exception) {
             appendLog("System: Overlay start failed: ${e.message}")
         }
@@ -389,7 +427,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun executeAction(action: UltronAction, originalText: String) {
         val replyText = when (action.intent.lowercase()) {
             "open_app" -> openAnyApp(action.app.ifBlank { originalText })
-            "youtube_search" -> openYouTubeSearch(action.query.ifBlank { originalText })
+            "youtube_search" -> {
+                val q = action.query.ifBlank { originalText }
+                val t = originalText.lowercase(Locale.getDefault())
+                val wantsPlay = t.contains("play") || t.contains("bajao") || t.contains("chalao") || t.contains("first video") || t.contains("pehla video")
+                if (wantsPlay) openYouTubeAndPlay(q) else openYouTubeSearch(q)
+            }
             "spotify_search" -> openSpotifySearch(action.query.ifBlank { originalText })
             "whatsapp_msg" -> openWhatsApp(action.phone, action.message)
             "playstore_search" -> openPlayStoreSearch(action.query.ifBlank { originalText })
@@ -433,11 +476,20 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val t = text.lowercase().trim()
         if (t.isBlank()) return null
 
-        // Explicit multi-step agent commands
-        if ((t.contains("spotify") && (t.contains("play") || t.contains("bajao") || t.contains("chalao"))) ||
-            (t.contains("youtube") && (t.contains("play") || t.contains("bajao") || t.contains("chalao")) && t.contains("search"))) {
-            // let agent loop handle it
-            return UltronAction(intent = "multi_step", query = text, reply = "Agent loop se kar raha hoon.")
+        // Explicit multi-step agent commands (full flow)
+        if (t.contains("spotify") && (t.contains("play") || t.contains("bajao") || t.contains("chalao") || t.contains("song") || t.contains("gaana"))) {
+            return UltronAction(intent = "multi_step", query = text, reply = "Spotify par play kar raha hoon.")
+        }
+        if (t.contains("youtube") && (t.contains("search") || t.contains("play") || t.contains("bajao") || t.contains("chalao") || t.contains("dikhao") || t.contains("video"))) {
+            // If user asked to play/chalao/bajao -> full agent loop (search + tap first video)
+            // If only search -> direct YouTube search intent
+            val wantsPlay = t.contains("play") || t.contains("bajao") || t.contains("chalao") || t.contains("first video") || t.contains("pehla video")
+            if (wantsPlay) {
+                return UltronAction(intent = "multi_step", query = text, reply = "YouTube par search karke play kar raha hoon.")
+            }
+            val q = extractYoutubeQuery(text)
+            if (q.isNotBlank()) return UltronAction(intent = "youtube_search", query = q, reply = "YouTube par '$q' search kar raha hoon.")
+            return UltronAction(intent = "open_app", app = "YouTube", reply = "YouTube khol raha hoon.")
         }
         if (t.startsWith("agent ") || t.startsWith("loop ")) {
             return UltronAction(intent = "multi_step", query = text.removePrefix("agent ").removePrefix("loop ").trim(), reply = "Agent loop start.")
@@ -485,8 +537,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val value = text.replace(Regex("^(type|likho)\\s+", RegexOption.IGNORE_CASE), "").trim()
             if (value.isNotEmpty()) return UltronAction(intent = "type_text", message = value, reply = "Text type kar raha hoon.")
         }
-        if (t == "back" || t == "peeche" || t == "wapas") return UltronAction(intent = "back", reply = "Back ja raha hoon.")
-        if (t == "home" || t == "home karo") return UltronAction(intent = "home", reply = "Home screen par ja raha hoon.")
+        if (t == "back" || t == "peeche" || t == "wapas" || t.contains("go back")) return UltronAction(intent = "back", reply = "Back ja raha hoon.")
+        if (t == "home" || t == "home karo" || t == "home jao" || t == "go home" ||
+            t.contains("home screen") || t.contains("home screen par jao") || t.contains("home screen pe jao") ||
+            t.contains("ghar jao") || t.contains("ghar screen") || t.contains("main screen") ||
+            t.contains("होम स्क्रीन") || t.contains("होम पर जाओ") || t.contains("होम जाओ")) {
+            return UltronAction(intent = "home", reply = "Home screen par ja raha hoon.")
+        }
         if (t == "recents" || t == "recent apps") return UltronAction(intent = "recents", reply = "Recent apps khol raha hoon.")
         if (t.contains("niche scroll") || t.contains("neeche scroll") || t == "scroll down" || t == "niche") return UltronAction(intent = "scroll", direction = "down", reply = "Neeche scroll kar raha hoon.")
         if (t.contains("upar scroll") || t == "scroll up" || t == "upar") return UltronAction(intent = "scroll", direction = "up", reply = "Upar scroll kar raha hoon.")
@@ -607,14 +664,78 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         return "${chosen.label} khol raha hoon."
     }
 
-    private fun openYouTubeSearch(query: String): String {
-        val q = query.trim().ifBlank { return "YouTube par kya search karna hai?" }
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q)))
-        intent.setPackage("com.google.android.youtube")
-        return try { startActivity(intent); "YouTube par '$q' search kar raha hoon." } catch (_: Exception) {
-            try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q)))); "YouTube browser me khol raha hoon." }
-            catch (e: Exception) { "YouTube open nahi ho paya: ${e.message}" }
+    private fun extractYoutubeQuery(text: String): String {
+        val t = text.trim()
+        val patterns = listOf(
+            Regex("(?i)(?:youtube\s+(?:pe|par|me|mein)?\s*)(.+?)(?:\s+(?:search|karo|kar do|dikhao|play|chalao|bajao|chala do|baja do))?$" ),
+            Regex("(?i)(?:search|play|chalao|bajao)\s+(.+?)\s+(?:on\s+youtube|youtube\s+par)$" )
+        )
+        for (p in patterns) {
+            val m = p.find(t)
+            if (m != null) {
+                val q = m.groupValues[1]
+                    .replace(Regex("(?i)\\b(search|karo|kar do|dikhao|play|chalao|bajao|chala do|baja do|video|song|gaana)\\b"), " ")
+                    .replace(Regex("\\s+"), " ").trim()
+                if (q.isNotBlank() && !q.equals("youtube", true)) return q
+            }
         }
+        return t.replace(Regex("(?i)youtube|search|karo|kar do|dikhao|play|chalao|bajao|pe|par|video"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun openYouTubeSearch(query: String): String {
+        val q = extractYoutubeQuery(query).ifBlank { query.trim() }
+        if (q.isBlank()) return "YouTube par kya search karna hai?"
+        val uri = Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q))
+        val intent = Intent(Intent.ACTION_VIEW, uri).setPackage("com.google.android.youtube").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return try {
+            startActivity(intent)
+            "YouTube par '$q' search kar raha hoon."
+        } catch (_: Exception) {
+            try {
+                val web = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(web)
+                "YouTube browser me '$q' search kar raha hoon."
+            } catch (e: Exception) {
+                "YouTube open nahi ho paya: ${e.message}"
+            }
+        }
+    }
+
+    private fun openYouTubeAndPlay(query: String): String {
+        val q = extractYoutubeQuery(query).ifBlank { query.trim() }
+        if (q.isBlank()) return "YouTube par kya chalana hai?"
+        val openMsg = openYouTubeSearch(q)
+        appendLog("System: $openMsg")
+        val svc = UltronAccessibilityService.instance ?: return "$openMsg (Accessibility ON karo to main first video auto-play kar dunga.)"
+        thread {
+            // wait for results to render, then tap first video via accessibility
+            sleepQuiet(2200)
+            var tapped = svc.clickNodeByText("first video", 0)
+            if (!tapped) {
+                // common YouTube UI fallbacks
+                tapped = svc.clickNodeByText(q, 0)
+            }
+            if (!tapped) {
+                // try finding a playable result by scanning elements and tapping first likely video card
+                val elements = svc.snapshotElementsList(40)
+                val candidate = elements.firstOrNull { e ->
+                    e.clickable && e.centerY > 250 && e.label.isNotBlank() &&
+                        !e.label.equals("search", true) && !e.label.equals("home", true) &&
+                        !e.label.equals("shorts", true) && !e.label.equals("subscriptions", true)
+                }
+                if (candidate != null) {
+                    val res = svc.tapNormalized(candidate.centerX, candidate.centerY)
+                    tapped = res.ok
+                }
+            }
+            runOnUiThread {
+                val msg = if (tapped) "'$q' ka first video play kar raha hoon." else "Search results khul gaye, but first video auto-tap nahi hua. Screen par tap karo."
+                appendLog("Ultron: $msg")
+                speak(msg)
+            }
+        }
+        return "$openMsg First video dhundh raha hoon."
     }
 
     private fun openSpotifySearch(query: String): String {
@@ -808,13 +929,16 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 return steps
             }
         }
-        // YouTube: "youtube pe/par X search/play"
-        Regex("youtube\\s+(?:pe|par)?\\s*(.+)").find(t)?.let { m ->
-            val q = cleanQuery(m.groupValues[1])
+        // YouTube: "youtube pe/par X search/play" (full flow)
+        if (t.contains("youtube")) {
+            val q = extractYoutubeQuery(text).ifBlank { cleanQuery(t.replace("youtube", "")) }
             if (q.isNotBlank()) {
                 steps.add(JSONObject().put("intent", "youtube_search").put("query", q))
-                steps.add(JSONObject().put("intent", "wait").put("ms", 2000))
-                steps.add(JSONObject().put("intent", "tap_node").put("query", "first video"))
+                steps.add(JSONObject().put("intent", "wait").put("ms", 2200))
+                val wantsPlay = t.contains("play") || t.contains("bajao") || t.contains("chalao") || t.contains("first video") || t.contains("pehla video") || t.contains("video")
+                if (wantsPlay) {
+                    steps.add(JSONObject().put("intent", "tap_node").put("query", "first video"))
+                }
                 return steps
             }
         }
@@ -857,7 +981,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         return when (intent) {
             "wait" -> { sleepQuiet(step.optLong("ms", 1000)); true }
             "open_app" -> { val r = openAnyApp(step.optString("app", step.optString("query", ""))); runOnUiThread { appendLog("Agent: $r") }; !r.contains("nahi mila") }
-            "youtube_search" -> { val r = openYouTubeSearch(step.optString("query", originalText)); runOnUiThread { appendLog("Agent: $r") }; true }
+            "youtube_search" -> {
+                val q = step.optString("query", originalText)
+                val t = originalText.lowercase(Locale.getDefault())
+                val wantsPlay = t.contains("play") || t.contains("bajao") || t.contains("chalao") || t.contains("first video") || t.contains("pehla video")
+                val r = if (wantsPlay && !step.optBoolean("search_only", false)) openYouTubeAndPlay(q) else openYouTubeSearch(q)
+                runOnUiThread { appendLog("Agent: $r") }
+                true
+            }
             "spotify_search" -> { val r = openSpotifySearch(step.optString("query", originalText)); runOnUiThread { appendLog("Agent: $r") }; true }
             "playstore_search" -> { val r = openPlayStoreSearch(step.optString("query", originalText)); runOnUiThread { appendLog("Agent: $r") }; true }
             "playstore_install" -> { val r = openPlayStoreInstall(step.optString("query", originalText)); runOnUiThread { appendLog("Agent: $r") }; true }

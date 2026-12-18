@@ -667,8 +667,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun extractYoutubeQuery(text: String): String {
         val t = text.trim()
         val patterns = listOf(
-            Regex("(?i)(?:youtube\s+(?:pe|par|me|mein)?\s*)(.+?)(?:\s+(?:search|karo|kar do|dikhao|play|chalao|bajao|chala do|baja do))?$" ),
-            Regex("(?i)(?:search|play|chalao|bajao)\s+(.+?)\s+(?:on\s+youtube|youtube\s+par)$" )
+            Regex("""(?i)(?:youtube\s+(?:pe|par|me|mein)?\s*)(.+?)(?:\s+(?:search|karo|kar do|dikhao|play|chalao|bajao|chala do|baja do))?$"""),
+            Regex("""(?i)(?:search|play|chalao|bajao)\s+(.+?)\s+(?:on\s+youtube|youtube\s+par)$""")
         )
         for (p in patterns) {
             val m = p.find(t)

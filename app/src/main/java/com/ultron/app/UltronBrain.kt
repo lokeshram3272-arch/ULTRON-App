@@ -706,7 +706,7 @@ object UltronBrain {
             "display" -> Settings.ACTION_DISPLAY_SETTINGS
             "sound" -> Settings.ACTION_SOUND_SETTINGS
             "accessibility" -> Settings.ACTION_ACCESSIBILITY_SETTINGS
-            else -> Settings.SETTINGS
+            else -> Settings.ACTION_SETTINGS
         }
         return try {
             context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))

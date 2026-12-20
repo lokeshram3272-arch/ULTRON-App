@@ -90,6 +90,21 @@ object UltronTts : TextToSpeech.OnInitListener {
         }
     }
 
+    /**
+     * Android's Voice API has no gender field. Most engines encode it in the
+     * voice name, so use a conservative name-based hint and fall back safely.
+     */
+    private fun looksFemale(voice: Voice): Boolean {
+        val name = voice.name.lowercase(Locale.getDefault())
+        val femaleHints = listOf("female", "woman", "zira", "samantha", "victoria", "serena", "moira", "karen", "susan")
+        val maleHints = listOf("male", "man", "david", "daniel", "mark", "google uk english male")
+        return when {
+            femaleHints.any { name.contains(it) } -> true
+            maleHints.any { name.contains(it) } -> false
+            else -> false
+        }
+    }
+
     private fun applyVoice() {
         val engine = tts
         if (engine == null || !ready) return
@@ -106,10 +121,9 @@ object UltronTts : TextToSpeech.OnInitListener {
                 if (supported.isEmpty()) return@post
 
                 // QUALITY_HIGH also covers QUALITY_VERY_HIGH where exposed.
-                val highQuality = supported.filter { it.quality >= TextToSpeech.QUALITY_HIGH }
+                val highQuality = supported.filter { it.quality >= Voice.QUALITY_HIGH }
                 val pool = highQuality.ifEmpty { supported }
-                val wantedGender = if (femaleVoice) Voice.GENDER_FEMALE else Voice.GENDER_MALE
-                val preferred = pool.filter { it.gender == wantedGender }
+                val preferred = pool.filter { looksFemale(it) == femaleVoice }
                 val chosen = preferred.firstOrNull()
                     ?: pool.sortedByDescending { it.quality }.firstOrNull()
                 if (chosen != null) {

@@ -1,7 +1,6 @@
 package com.ultron.app
 
 import android.Manifest
-import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -10,61 +9,51 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.view.View
-import android.widget.ImageButton
-import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.ultron.app.databinding.ActivityVoiceCallBinding
 
 class VoiceCallActivity : AppCompatActivity() {
 
-    private lateinit var statusText: TextView
-    private lateinit var subtitleText: TextView
-    private lateinit var muteBtn: ImageButton
-    private lateinit var endBtn: ImageButton
-    private lateinit var minimizeBtn: ImageButton
-    private lateinit var muteLabel: TextView
-    private lateinit var orbInner: View
-
+    private lateinit var binding: ActivityVoiceCallBinding
+    private var receiverRegistered = false
     private var muted = false
-    private var pulseAnimator: ObjectAnimator? = null
+    private var orbAnimator: ValueAnimator? = null
 
-    private val micPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            startBackgroundListening()
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants[Manifest.permission.RECORD_AUDIO] == true) {
+            startCallListening()
         } else {
-            statusText.text = "Microphone permission denied"
-            subtitleText.text = "Mic permission needed for voice mode."
+            binding.callStatus.text = "Microphone permission denied"
+            binding.callSubtitle.text = "Mic permission is needed for voice mode."
         }
     }
 
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent == null) return
-            when (intent.action) {
-                UltronOverlayService.ACTION_LISTEN_STATE -> {
-                    val listening = intent.getBooleanExtra("listening", false)
-                    val isMuted = intent.getBooleanExtra("muted", false)
-                    val paused = intent.getBooleanExtra("paused", false)
-                    val heard = intent.getStringExtra("heard") ?: ""
-                    muted = isMuted
-                    muteLabel.text = if (muted) "Unmute" else "Mute"
-                    statusText.text = when {
+            val received = intent ?: return
+            when (received.action) {
+                UltronListeningService.ACTION_STATE -> {
+                    val listening = received.getBooleanExtra(UltronListeningService.EXTRA_LISTENING, false)
+                    muted = received.getBooleanExtra(UltronListeningService.EXTRA_MUTED, false)
+                    val heard = received.getStringExtra(UltronListeningService.EXTRA_HEARD)?.trim().orEmpty()
+                    val reason = received.getStringExtra(UltronListeningService.EXTRA_REASON)?.trim().orEmpty()
+
+                    binding.labelMute.text = if (muted) "Unmute" else "Mute"
+                    binding.callStatus.text = when {
                         muted -> "Muted"
-                        paused -> "Paused"
+                        heard.isNotEmpty() -> "Heard: ${heard.take(60)}"
                         listening -> "Ultron is listening..."
-                        heard.isNotBlank() -> "Heard: ${heard.take(60)}"
+                        reason.isNotEmpty() -> reason
                         else -> "Ready to listen..."
                     }
                 }
-                UltronOverlayService.ACTION_SCREEN_READ -> {
-                    val text = intent.getStringExtra("text") ?: ""
-                    if (text.isNotBlank() && statusText.text.toString().startsWith("Ultron is listening")) {
-                        // keep listening status; result is handled by MainActivity
-                    }
+                UltronListeningService.ACTION_HEARD -> {
+                    val text = received.getStringExtra(UltronListeningService.EXTRA_TEXT)?.trim().orEmpty()
+                    if (text.isNotEmpty()) binding.callStatus.text = "Heard: ${text.take(60)}"
                 }
             }
         }
@@ -72,101 +61,136 @@ class VoiceCallActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_voice_call)
+        binding = ActivityVoiceCallBinding.inflate(layoutInflater)
+        setContentView(binding.root)
 
-        statusText = findViewById(R.id.callStatus)
-        subtitleText = findViewById(R.id.callSubtitle)
-        muteBtn = findViewById(R.id.btnCallMute)
-        endBtn = findViewById(R.id.btnCallEnd)
-        minimizeBtn = findViewById(R.id.btnCallMinimize)
-        muteLabel = findViewById(R.id.labelMute)
-        orbInner = findViewById(R.id.callOrbInner)
+        UltronTts.init(this)
 
-        muteBtn.setOnClickListener { toggleMute() }
-        endBtn.setOnClickListener { endCall() }
-        minimizeBtn.setOnClickListener { minimizeCall() }
+        binding.btnCallMute.setOnClickListener { toggleMute() }
+        binding.btnCallEnd.setOnClickListener { endCall() }
+        binding.btnCallMinimize.setOnClickListener { minimizeCall() }
 
-        startPulse()
-        ensureMicAndStart()
+        startOrbAnimation()
+        ensurePermissionsAndStart()
     }
 
     override fun onResume() {
         super.onResume()
-        val filter = IntentFilter().apply {
-            addAction(UltronOverlayService.ACTION_LISTEN_STATE)
-            addAction(UltronOverlayService.ACTION_SCREEN_READ)
-        }
-        try {
-            if (Build.VERSION.SDK_INT >= 33) registerReceiver(stateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            else @Suppress("DEPRECATION") registerReceiver(stateReceiver, filter)
-        } catch (_: Exception) {}
+        registerStateReceiver()
     }
 
     override fun onPause() {
-        try { unregisterReceiver(stateReceiver) } catch (_: Exception) {}
+        unregisterStateReceiver()
         super.onPause()
     }
 
     override fun onDestroy() {
-        pulseAnimator?.cancel()
+        orbAnimator?.cancel()
+        orbAnimator = null
         super.onDestroy()
     }
 
-    private fun ensureMicAndStart() {
-        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (granted) startBackgroundListening() else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    private fun ensurePermissionsAndStart() {
+        val missing = ArrayList<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            missing.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            missing.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (missing.isEmpty()) {
+            startCallListening()
+        } else {
+            permissionLauncher.launch(missing.toTypedArray())
+        }
     }
 
-    private fun startBackgroundListening() {
-        val svcIntent = Intent(this, UltronOverlayService::class.java).apply {
-            action = UltronOverlayService.ACTION_START_BACKGROUND_LISTEN
-            putExtra(UltronOverlayService.EXTRA_SHOW_OVERLAY, false)
-        }
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svcIntent) else startService(svcIntent)
-            statusText.text = "Ultron is listening..."
-            subtitleText.text = "Keeps listening if you leave this screen."
-        } catch (e: Exception) {
-            statusText.text = "Could not start listening"
-            subtitleText.text = e.message ?: "Service start failed"
-        }
+    private fun startCallListening() {
+        sendServiceAction(UltronListeningService.ACTION_START)
+        binding.callStatus.text = "Ultron is listening..."
+        binding.callSubtitle.text = "Keeps listening if you leave this screen."
     }
 
     private fun toggleMute() {
         muted = !muted
-        muteLabel.text = if (muted) "Unmute" else "Mute"
-        statusText.text = if (muted) "Muted" else "Ultron is listening..."
-        val i = Intent(this, UltronOverlayService::class.java).apply {
-            action = if (muted) UltronOverlayService.ACTION_MUTE else UltronOverlayService.ACTION_UNMUTE
-        }
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i) else startService(i)
-        } catch (_: Exception) {}
+        binding.labelMute.text = if (muted) "Unmute" else "Mute"
+        binding.callStatus.text = if (muted) "Muted" else "Ultron is listening..."
+        sendServiceAction(
+            if (muted) UltronListeningService.ACTION_MUTE else UltronListeningService.ACTION_UNMUTE
+        )
     }
 
     private fun minimizeCall() {
-        // Keep background listening service running; no floating popup window.
-        // Ensure service is in background-listen mode (no overlay).
-        val i = Intent(this, UltronOverlayService::class.java).apply {
-            action = UltronOverlayService.ACTION_START_BACKGROUND_LISTEN
-            putExtra(UltronOverlayService.EXTRA_SHOW_OVERLAY, false)
-        }
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i) else startService(i)
-        } catch (_: Exception) {}
+        // Notification-only background listening. No floating popup is created.
+        sendServiceAction(UltronListeningService.ACTION_START_BACKGROUND)
+        binding.callSubtitle.text = "Listening in background. Tap the notification to return."
         moveTaskToBack(true)
     }
 
     private fun endCall() {
-        try { stopService(Intent(this, UltronOverlayService::class.java)) } catch (_: Exception) {}
+        sendServiceAction(UltronListeningService.ACTION_STOP)
+        try {
+            stopService(Intent(this, UltronListeningService::class.java))
+        } catch (_: Exception) {
+        }
         finish()
     }
 
-    private fun startPulse() {
-        pulseAnimator = ObjectAnimator.ofFloat(orbInner, "alpha", 0.55f, 1.0f).apply {
-            duration = 900
-            repeatMode = ValueAnimator.REVERSE
+    private fun sendServiceAction(action: String) {
+        val intent = Intent(this, UltronListeningService::class.java).setAction(action)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun registerStateReceiver() {
+        if (receiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(UltronListeningService.ACTION_STATE)
+            addAction(UltronListeningService.ACTION_HEARD)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(stateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(stateReceiver, filter)
+            }
+            receiverRegistered = true
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterStateReceiver() {
+        if (!receiverRegistered) return
+        try {
+            unregisterReceiver(stateReceiver)
+        } catch (_: Exception) {
+        }
+        receiverRegistered = false
+    }
+
+    private fun startOrbAnimation() {
+        orbAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 950
             repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            addUpdateListener { animation ->
+                val value = animation.animatedValue as? Float ?: 0f
+                binding.callOrbInner.alpha = 0.55f + (0.45f * value)
+                binding.callOrbInner.scaleX = 0.94f + (0.14f * value)
+                binding.callOrbInner.scaleY = 0.94f + (0.14f * value)
+            }
             start()
         }
     }

@@ -1,23 +1,10 @@
 <resources>
     <string name="app_name">Ultron</string>
+    <string name="listening_service_label">Ultron Background Listening</string>
     <string name="accessibility_service_label">Ultron Android Automation</string>
-    <string name="accessibility_service_description">Ultron uses Accessibility to perform screen actions like lock, back, home, tap, and scroll when you ask by voice. No root or ADB required.</string>
-    <string name="hint_command">Type a command (e.g. open YouTube, torch on)</string>
-    <string name="btn_listen">LISTEN</string>
-    <string name="btn_send">SEND</string>
-    <string name="btn_settings">SETTINGS</string>
-    <string name="voice_male">Male Voice</string>
-    <string name="voice_female">Female Voice</string>
-    <string name="status_ready">Ready. Tap LISTEN or type a command.</string>
-    <string name="btn_read_screen">READ SCREEN</string>
-    <string name="btn_overlay">FLOAT</string>
-    <string name="overlay_title">Ultron Assist</string>
-    <string name="overlay_listen">LISTEN</string>
-    <string name="overlay_read">READ</string>
-    <string name="overlay_back">BACK</string>
-    <string name="overlay_home">HOME</string>
-    <string name="overlay_type">TYPE</string>
-    <string name="overlay_close">CLOSE</string>
-    <string name="overlay_hint">Text for focused field...</string>
-    <string name="overlay_result_empty">Screen tree will appear here.</string>
+    <string name="accessibility_service_description">Ultron uses Accessibility to perform screen actions like home, back, recents, tap, scroll and torch control when you ask by voice. No root or ADB is used. Banking, payment and password apps are blocked from automation.</string>
+    <string name="hint_command">Ask me anything...</string>
+    <string name="status_ready">Ready. Tap to talk.</string>
+    <string name="voice_male">Male voice</string>
+    <string name="voice_female">Female voice</string>
 </resources>

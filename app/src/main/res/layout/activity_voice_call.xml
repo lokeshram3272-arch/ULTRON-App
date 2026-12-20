@@ -10,7 +10,7 @@
         android:id="@+id/callTitle"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginTop="24dp"
+        android:layout_marginTop="28dp"
         android:text="ULTRON"
         android:textColor="@color/ultron_neon"
         android:textSize="22sp"
@@ -21,19 +21,19 @@
 
     <FrameLayout
         android:id="@+id/callOrbContainer"
-        android:layout_width="260dp"
-        android:layout_height="260dp"
+        android:layout_width="280dp"
+        android:layout_height="280dp"
         android:background="@drawable/orb_glow_bg"
-        app:layout_constraintBottom_toTopOf="@+id/callStatus"
+        app:layout_constraintBottom_toTopOf="@id/callStatus"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toBottomOf="@id/callTitle"
-        app:layout_constraintVertical_bias="0.45">
+        app:layout_constraintVertical_bias="0.5">
 
         <View
             android:id="@+id/callOrbInner"
-            android:layout_width="150dp"
-            android:layout_height="150dp"
+            android:layout_width="164dp"
+            android:layout_height="164dp"
             android:layout_gravity="center"
             android:background="@drawable/mic_glow_bg" />
     </FrameLayout>
@@ -48,7 +48,7 @@
         android:textColor="@color/ultron_text"
         android:textSize="20sp"
         android:textStyle="bold"
-        app:layout_constraintBottom_toTopOf="@+id/callSubtitle"
+        app:layout_constraintBottom_toTopOf="@id/callSubtitle"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent" />
 
@@ -56,12 +56,12 @@
         android:id="@+id/callSubtitle"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_marginBottom="36dp"
+        android:layout_marginBottom="40dp"
         android:gravity="center"
         android:text="Keeps listening if you leave this screen."
         android:textColor="@color/ultron_text_muted"
         android:textSize="14sp"
-        app:layout_constraintBottom_toTopOf="@+id/callButtonsRow"
+        app:layout_constraintBottom_toTopOf="@id/callButtonsRow"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent" />
 
@@ -81,14 +81,16 @@
             android:layout_height="wrap_content"
             android:gravity="center"
             android:orientation="vertical">
+
             <ImageButton
                 android:id="@+id/btnCallMute"
                 android:layout_width="64dp"
                 android:layout_height="64dp"
                 android:background="@drawable/call_btn_bg"
-                android:contentDescription="Mute"
+                android:contentDescription="Mute microphone"
                 android:src="@android:drawable/ic_lock_silent_mode"
                 app:tint="@color/ultron_text" />
+
             <TextView
                 android:id="@+id/labelMute"
                 android:layout_width="wrap_content"
@@ -99,43 +101,32 @@
                 android:textSize="12sp" />
         </LinearLayout>
 
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="36dp"
-            android:layout_marginEnd="36dp"
-            android:gravity="center"
-            android:orientation="vertical">
-            <ImageButton
-                android:id="@+id/btnCallEnd"
-                android:layout_width="72dp"
-                android:layout_height="72dp"
-                android:background="@drawable/call_btn_end_bg"
-                android:contentDescription="End"
-                android:src="@android:drawable/ic_menu_close_clear_cancel"
-                app:tint="@color/white" />
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:text="End"
-                android:textColor="@color/ultron_text_muted"
-                android:textSize="12sp" />
-        </LinearLayout>
+        <ImageButton
+            android:id="@+id/btnCallEnd"
+            android:layout_width="76dp"
+            android:layout_height="76dp"
+            android:layout_marginStart="32dp"
+            android:layout_marginEnd="32dp"
+            android:background="@drawable/call_btn_end_bg"
+            android:contentDescription="End call"
+            android:src="@android:drawable/ic_menu_close_clear_cancel"
+            app:tint="@color/white" />
 
         <LinearLayout
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:gravity="center"
             android:orientation="vertical">
+
             <ImageButton
                 android:id="@+id/btnCallMinimize"
                 android:layout_width="64dp"
                 android:layout_height="64dp"
                 android:background="@drawable/call_btn_bg"
-                android:contentDescription="Minimize"
+                android:contentDescription="Minimize call"
                 android:src="@android:drawable/arrow_down_float"
                 app:tint="@color/ultron_text" />
+
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"

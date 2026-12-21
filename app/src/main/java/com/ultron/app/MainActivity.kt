@@ -464,7 +464,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                             binding.statusText.text = "Ready. Tap to talk."
                             if (text.isNotBlank()) {
                                 popupFinalText = text
-                                popupLiveText?.text = ""$text""
+                                popupLiveText?.text = "\"$text\""
                                 popupStatus?.text = "Heard you"
                                 popupWave?.setActive(false)
                                 if (micDialog?.isShowing == true && !isPopupPaused) {

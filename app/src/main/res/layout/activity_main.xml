@@ -4,9 +4,7 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/ultron_bg"
-    android:paddingStart="16dp"
-    android:paddingEnd="16dp"
-    android:paddingTop="18dp">
+    android:padding="16dp">
 
     <TextView
         android:id="@+id/titleText"
@@ -16,46 +14,54 @@
         android:textColor="@color/ultron_neon"
         android:textSize="30sp"
         android:textStyle="bold"
-        app:layout_constraintEnd_toStartOf="@id/btnSettings"
+        app:layout_constraintEnd_toStartOf="@+id/btnSettings"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
-
-    <ImageButton
-        android:id="@+id/btnSettings"
-        android:layout_width="48dp"
-        android:layout_height="48dp"
-        android:background="@drawable/call_btn_bg"
-        android:contentDescription="Settings"
-        android:src="@android:drawable/ic_menu_manage"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintTop_toTopOf="parent"
-        app:tint="@color/ultron_accent_bright" />
 
     <TextView
         android:id="@+id/subtitleText"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:text="Your LIA-style voice agent"
+        android:layout_marginTop="2dp"
+        android:text="Your AI assistant"
         android:textColor="@color/ultron_text_muted"
         android:textSize="13sp"
-        app:layout_constraintEnd_toStartOf="@id/btnSettings"
+        app:layout_constraintEnd_toStartOf="@+id/btnSettings"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toBottomOf="@id/titleText" />
+
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnSettings"
+        style="@style/Widget.Material3.Button.OutlinedButton"
+        android:layout_width="44dp"
+        android:layout_height="44dp"
+        android:insetLeft="0dp"
+        android:insetTop="0dp"
+        android:insetRight="0dp"
+        android:insetBottom="0dp"
+        android:padding="0dp"
+        android:contentDescription="Settings"
+        app:icon="@android:drawable/ic_menu_manage"
+        app:iconGravity="textStart"
+        app:iconPadding="0dp"
+        app:iconTint="@color/ultron_accent_bright"
+        app:strokeColor="@color/ultron_accent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
 
     <TextView
         android:id="@+id/accessibilityBadge"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="10dp"
-        android:background="@drawable/badge_bg"
+        android:background="@drawable/card_bg"
         android:paddingStart="12dp"
-        android:paddingTop="5dp"
+        android:paddingTop="6dp"
         android:paddingEnd="12dp"
-        android:paddingBottom="5dp"
-        android:text="ACCESSIBILITY: OFF"
-        android:textColor="@color/ultron_text_muted"
-        android:textSize="11sp"
-        android:textStyle="bold"
+        android:paddingBottom="6dp"
+        android:text="Accessibility: OFF"
+        android:textColor="#FFB86B"
+        android:textSize="12sp"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toBottomOf="@id/subtitleText" />
 
@@ -64,6 +70,7 @@
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_marginTop="10dp"
+        android:gravity="center"
         android:text="Ready. Tap to talk."
         android:textColor="@color/ultron_text"
         android:textSize="14sp"
@@ -71,112 +78,111 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toBottomOf="@id/accessibilityBadge" />
 
-    <ScrollView
-        android:id="@+id/contentScroll"
-        android:layout_width="0dp"
-        android:layout_height="0dp"
-        android:layout_marginTop="12dp"
-        android:layout_marginBottom="104dp"
-        android:fillViewport="true"
-        app:layout_constraintBottom_toTopOf="@id/bottomNav"
+    <FrameLayout
+        android:id="@+id/micContainer"
+        android:layout_width="230dp"
+        android:layout_height="230dp"
+        android:layout_marginTop="18dp"
+        android:background="@drawable/mic_glow_bg"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toBottomOf="@id/statusText">
 
-        <LinearLayout
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnListen"
+            android:layout_width="148dp"
+            android:layout_height="148dp"
+            android:layout_gravity="center"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="TAP TO TALK"
+            android:textColor="@color/white"
+            android:textSize="14sp"
+            android:textStyle="bold"
+            app:backgroundTint="@color/ultron_accent"
+            app:cornerRadius="74dp"
+            app:icon="@drawable/ic_mic"
+            app:iconGravity="textTop"
+            app:iconPadding="8dp"
+            app:iconTint="@color/white"
+            app:strokeColor="@color/ultron_accent_bright"
+            app:strokeWidth="2dp" />
+    </FrameLayout>
+
+    <LinearLayout
+        android:id="@+id/inputRow"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="18dp"
+        android:background="@drawable/input_bg"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="14dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="6dp"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/micContainer">
+
+        <EditText
+            android:id="@+id/inputCommand"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:background="@android:color/transparent"
+            android:hint="Ask me anything..."
+            android:imeOptions="actionSend"
+            android:inputType="textCapSentences|textMultiLine"
+            android:maxLines="3"
+            android:padding="10dp"
+            android:textColor="@color/ultron_text"
+            android:textColorHint="@color/ultron_text_muted" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnSend"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Send"
+            android:textColor="@color/white"
+            app:backgroundTint="@color/ultron_card_2" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/logLabel"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="14dp"
+        android:text="Response"
+        android:textColor="@color/ultron_text_muted"
+        android:textSize="12sp"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/inputRow" />
+
+    <ScrollView
+        android:id="@+id/logScroll"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:layout_marginTop="6dp"
+        android:layout_marginBottom="10dp"
+        android:background="@drawable/card_bg"
+        android:fillViewport="true"
+        android:padding="12dp"
+        app:layout_constraintBottom_toTopOf="@id/bottomNav"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/logLabel">
+
+        <TextView
+            android:id="@+id/logText"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:paddingBottom="12dp">
-
-            <FrameLayout
-                android:id="@+id/micContainer"
-                android:layout_width="236dp"
-                android:layout_height="236dp"
-                android:layout_gravity="center_horizontal"
-                android:background="@drawable/mic_glow_bg">
-
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnListen"
-                    android:layout_width="148dp"
-                    android:layout_height="148dp"
-                    android:layout_gravity="center"
-                    android:insetTop="0dp"
-                    android:insetBottom="0dp"
-                    android:text="TAP\nTO TALK"
-                    android:textColor="@color/white"
-                    android:textSize="14sp"
-                    android:textStyle="bold"
-                    app:backgroundTint="@color/ultron_accent"
-                    app:cornerRadius="74dp"
-                    app:icon="@drawable/ic_mic"
-                    app:iconGravity="textTop"
-                    app:iconPadding="4dp"
-                    app:iconTint="@color/white"
-                    app:strokeColor="@color/ultron_accent_bright"
-                    app:strokeWidth="2dp" />
-            </FrameLayout>
-
-            <LinearLayout
-                android:id="@+id/inputRow"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:background="@drawable/input_bg"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="14dp"
-                android:paddingTop="6dp"
-                android:paddingEnd="8dp"
-                android:paddingBottom="6dp">
-
-                <EditText
-                    android:id="@+id/inputCommand"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:background="@android:color/transparent"
-                    android:hint="Ask me anything..."
-                    android:imeOptions="actionSend"
-                    android:inputType="textCapSentences|textMultiLine"
-                    android:maxLines="3"
-                    android:padding="10dp"
-                    android:textColor="@color/ultron_text"
-                    android:textColorHint="@color/ultron_text_muted" />
-
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnSend"
-                    style="@style/Widget.Material3.Button.TonalButton"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="SEND"
-                    android:textColor="@color/white"
-                    app:backgroundTint="@color/ultron_card_2" />
-            </LinearLayout>
-
-            <TextView
-                android:id="@+id/logLabel"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="14dp"
-                android:text="Response / Agent Log"
-                android:textColor="@color/ultron_text_muted"
-                android:textSize="12sp" />
-
-            <TextView
-                android:id="@+id/logText"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:background="@drawable/card_bg"
-                android:lineSpacingExtra="2dp"
-                android:minHeight="120dp"
-                android:padding="12dp"
-                android:text="Ultron ready."
-                android:textColor="@color/ultron_text"
-                android:textIsSelectable="true"
-                android:textSize="13sp" />
-        </LinearLayout>
+            android:lineSpacingExtra="2dp"
+            android:text="Ultron ready."
+            android:textColor="@color/ultron_text"
+            android:textIsSelectable="true"
+            android:textSize="13sp" />
     </ScrollView>
 
     <com.google.android.material.bottomnavigation.BottomNavigationView
@@ -187,39 +193,26 @@
         app:itemIconTint="@color/ultron_accent_bright"
         app:itemTextColor="@color/ultron_text_muted"
         app:labelVisibilityMode="labeled"
+        app:menu="@menu/bottom_nav_menu"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent"
-        app:menu="@menu/bottom_nav_menu" />
+        app:layout_constraintStart_toStartOf="parent" />
 
-    <FrameLayout
-        android:id="@+id/orbContainer"
-        android:layout_width="96dp"
-        android:layout_height="96dp"
-        android:layout_marginBottom="24dp"
+    <com.google.android.material.floatingactionbutton.FloatingActionButton
+        android:id="@+id/fabCallOrb"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="28dp"
+        android:contentDescription="Open call mode"
+        android:src="@android:drawable/ic_btn_speak_now"
+        app:backgroundTint="@color/ultron_accent"
+        app:tint="@color/white"
+        app:fabCustomSize="74dp"
+        app:maxImageSize="34dp"
+        app:elevation="12dp"
+        app:borderWidth="0dp"
         app:layout_constraintBottom_toBottomOf="@id/bottomNav"
         app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent">
-
-        <View
-            android:id="@+id/orbHalo"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:background="@drawable/orb_glow_bg" />
-
-        <com.google.android.material.floatingactionbutton.FloatingActionButton
-            android:id="@+id/fabOrb"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="center"
-            android:contentDescription="Open Ultron voice call"
-            android:src="@drawable/ic_mic"
-            app:backgroundTint="@color/ultron_accent"
-            app:borderWidth="0dp"
-            app:elevation="10dp"
-            app:fabCustomSize="68dp"
-            app:maxImageSize="32dp"
-            app:tint="@color/white" />
-    </FrameLayout>
+        app:layout_constraintStart_toStartOf="parent" />
 
 </androidx.constraintlayout.widget.ConstraintLayout>

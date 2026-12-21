@@ -6,7 +6,7 @@ import android.content.Intent
 import android.util.Log
 
 /**
- * Local IPC bridge for ultron.py (Termux).
+ * Local IPC bridge for Termux / automation.
  * Example:
  * am broadcast -a com.ultron.app.CMD -n com.ultron.app/.CommandReceiver --es action tap_text --es text Install
  */
@@ -19,46 +19,23 @@ class CommandReceiver : BroadcastReceiver() {
 
         fun ok(msg: String) { resultData = "ok:$msg" }
         fun err(msg: String) { resultData = "error:$msg" }
-        fun okWith(msg: String, snap: String) {
-            val body = "$msg\n$snap"
-            resultData = "ok:" + body.take(900)
-        }
+        fun okWith(msg: String, snap: String) { resultData = "ok:" + "$msg\n$snap".take(900) }
 
         if (action.isEmpty()) { err("missing action"); return }
-
         if (svc == null) {
-            when (action) {
-                "ping" -> { ok("pong-no-accessibility"); return }
-                else -> { err("AccessibilityService OFF. Enable Ultron in Accessibility settings."); return }
-            }
+            if (action == "ping") { ok("pong-no-accessibility"); return }
+            err("AccessibilityService OFF. Enable Ultron Android Automation in Accessibility settings.")
+            return
         }
 
         when (action) {
             "ping" -> ok("pong")
-            "back" -> {
-                val r = svc.performAndSnapshot("back") { svc.doBack() }
-                if (r.ok) okWith(r.message, r.snapshot) else err(r.message + "\n" + r.snapshot)
-            }
-            "home" -> {
-                val r = svc.performAndSnapshot("home") { svc.doHome() }
-                if (r.ok) okWith(r.message, r.snapshot) else err(r.message + "\n" + r.snapshot)
-            }
-            "recents" -> {
-                val r = svc.performAndSnapshot("recents") { svc.doRecents() }
-                if (r.ok) okWith(r.message, r.snapshot) else err(r.message + "\n" + r.snapshot)
-            }
-            "notifications" -> {
-                val r = svc.performAndSnapshot("notifications") { svc.doNotifications() }
-                if (r.ok) okWith(r.message, r.snapshot) else err(r.message + "\n" + r.snapshot)
-            }
-            "screenshot" -> {
-                val r = svc.performAndSnapshot("screenshot") { svc.doScreenshot() }
-                if (r.ok) okWith(r.message, r.snapshot) else err(r.message)
-            }
-            "lock", "lock_screen" -> {
-                val r = svc.performAndSnapshot("lock") { svc.doLockScreen() }
-                if (r.ok) okWith(r.message, r.snapshot) else err(r.message)
-            }
+            "back" -> { val r = svc.performAndSnapshot("back") { svc.doBack() }; if (r.ok) okWith(r.message, r.snapshot) else err(r.message + "\n" + r.snapshot) }
+            "home" -> { val r = svc.performAndSnapshot("home") { svc.doHome() }; if (r.ok) okWith(r.message, r.snapshot) else err(r.message + "\n" + r.snapshot) }
+            "recents" -> { val r = svc.performAndSnapshot("recents") { svc.doRecents() }; if (r.ok) okWith(r.message, r.snapshot) else err(r.message + "\n" + r.snapshot) }
+            "notifications" -> { val r = svc.performAndSnapshot("notifications") { svc.doNotifications() }; if (r.ok) okWith(r.message, r.snapshot) else err(r.message + "\n" + r.snapshot) }
+            "screenshot" -> { val r = svc.performAndSnapshot("screenshot") { svc.doScreenshot() }; if (r.ok) okWith(r.message, r.snapshot) else err(r.message) }
+            "lock", "lock_screen" -> { val r = svc.performAndSnapshot("lock") { svc.doLockScreen() }; if (r.ok) okWith(r.message, r.snapshot) else err(r.message) }
             "scroll" -> {
                 val dir = i.getStringExtra("direction") ?: i.getStringExtra("text") ?: "down"
                 val r = svc.performAndSnapshot("scroll:$dir") { svc.doScroll(dir) }
@@ -67,9 +44,7 @@ class CommandReceiver : BroadcastReceiver() {
             "tap", "tap_xy", "click" -> {
                 val xRaw = i.getStringExtra("x")
                 val yRaw = i.getStringExtra("y")
-                val normalized = i.getStringExtra("normalized")?.lowercase() == "true" ||
-                    ((xRaw?.toIntOrNull() ?: -1) in 0..1000 && (yRaw?.toIntOrNull() ?: -1) in 0..1000 &&
-                        (i.getStringExtra("space")?.lowercase() == "norm" || i.getStringExtra("space")?.lowercase() == "1000"))
+                val normalized = i.getStringExtra("space")?.lowercase() == "norm"
                 if (normalized && xRaw != null && yRaw != null) {
                     val r = svc.tapNormalized(xRaw.toIntOrNull() ?: 0, yRaw.toIntOrNull() ?: 0)
                     if (r.ok) okWith(r.message, r.snapshot) else err(r.message + "\n" + r.snapshot)
@@ -77,16 +52,13 @@ class CommandReceiver : BroadcastReceiver() {
                 }
                 val x = parseCoord(xRaw, svc.screenWidth())
                 val y = parseCoord(yRaw, svc.screenHeight())
-                if (x == null || y == null) { err("tap needs x,y (pixels or % or normalized 0-1000 with space=norm)"); return }
+                if (x == null || y == null) { err("tap needs x,y"); return }
                 val label = i.getStringExtra("label") ?: i.getStringExtra("text") ?: ""
                 val r = svc.performAndSnapshot("tap:$x,$y") { svc.doTapOrClick(x, y, label) }
                 if (r.ok) okWith(r.message, r.snapshot) else err(r.message + "\n" + r.snapshot)
             }
             "tap_text", "find_and_tap", "click_text" -> {
-                val text = i.getStringExtra("text")
-                    ?: i.getStringExtra("query")
-                    ?: i.getStringExtra("label")
-                    ?: ""
+                val text = i.getStringExtra("text") ?: i.getStringExtra("query") ?: i.getStringExtra("label") ?: ""
                 if (text.isBlank()) { err("tap_text needs text"); return }
                 val okTap = svc.clickNodeByText(text, 0)
                 val snap = svc.snapshotElements()
@@ -99,10 +71,7 @@ class CommandReceiver : BroadcastReceiver() {
                 val snap = svc.snapshotElements()
                 if (okType) okWith("typed", snap) else err("no focused editable field\n$snap")
             }
-            "read_screen", "snapshot", "elements" -> {
-                val dump = svc.snapshotElements(40)
-                resultData = "ok:" + dump.take(900)
-            }
+            "read_screen", "snapshot", "elements" -> resultData = "ok:" + svc.snapshotElements(40).take(900)
             "open_app" -> {
                 val pkg = i.getStringExtra("package") ?: ""
                 if (pkg.isBlank()) { err("open_app needs package"); return }

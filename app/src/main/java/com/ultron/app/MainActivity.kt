@@ -106,9 +106,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun handleIncomingIntent(i: Intent?) {
-        val cmd = i?.getStringExtra(UltronVoiceService.EXTRA_COMMAND)?.trim().orEmpty()
+        val intentSafe = i ?: return
+        val cmd = intentSafe.getStringExtra(UltronVoiceService.EXTRA_COMMAND)?.trim().orEmpty()
         if (cmd.isNotEmpty()) {
-            i.removeExtra(UltronVoiceService.EXTRA_COMMAND)
+            intentSafe.removeExtra(UltronVoiceService.EXTRA_COMMAND)
             appendLog("Voice: $cmd")
             handleCommand(cmd)
         }

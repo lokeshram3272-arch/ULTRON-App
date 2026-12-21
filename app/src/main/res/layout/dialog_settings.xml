@@ -39,7 +39,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="16dp"
-        android:hint="Gemini API key (optional)"
+        android:hint="Gemini API key (aistudio.google.com se free)"
         android:inputType="textPassword"
         android:textColor="@color/ultron_text"
         android:textColorHint="@color/ultron_text_muted" />

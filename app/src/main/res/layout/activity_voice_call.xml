@@ -35,7 +35,7 @@
             android:layout_width="150dp"
             android:layout_height="150dp"
             android:layout_gravity="center"
-            android:background="@drawable/mic_glow_bg" />
+            android:background="@drawable/orb_core_bg" />
     </FrameLayout>
 
     <TextView

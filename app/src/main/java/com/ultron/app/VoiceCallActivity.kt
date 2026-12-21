@@ -1,6 +1,7 @@
 package com.ultron.app
 
 import android.Manifest
+import android.animation.ArgbEvaluator
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.content.BroadcastReceiver
@@ -8,9 +9,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.view.animation.LinearInterpolator
 import android.widget.ImageButton
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,6 +33,10 @@ class VoiceCallActivity : AppCompatActivity() {
 
     private var muted = false
     private var pulseAnimator: ObjectAnimator? = null
+    private var rotateAnimator: ObjectAnimator? = null
+    private var colorAnimator: ValueAnimator? = null
+    private var scaleXAnimator: ObjectAnimator? = null
+    private var scaleYAnimator: ObjectAnimator? = null
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -95,6 +103,10 @@ class VoiceCallActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         pulseAnimator?.cancel()
+        rotateAnimator?.cancel()
+        colorAnimator?.cancel()
+        scaleXAnimator?.cancel()
+        scaleYAnimator?.cancel()
         super.onDestroy()
     }
 
@@ -146,6 +158,51 @@ class VoiceCallActivity : AppCompatActivity() {
             duration = 900
             repeatMode = ValueAnimator.REVERSE
             repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            start()
+        }
+        // Smooth rotation
+        rotateAnimator = ObjectAnimator.ofFloat(orbInner, "rotation", 0f, 360f).apply {
+            duration = 7000
+            repeatMode = ValueAnimator.RESTART
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            start()
+        }
+        // Gentle scale pulse
+        scaleXAnimator = ObjectAnimator.ofFloat(orbInner, "scaleX", 0.92f, 1.06f).apply {
+            duration = 1200
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            start()
+        }
+        scaleYAnimator = ObjectAnimator.ofFloat(orbInner, "scaleY", 0.92f, 1.06f).apply {
+            duration = 1200
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            start()
+        }
+        // Color-changing glow (purple -> blue -> cyan -> purple)
+        val c1 = Color.parseColor("#B06CFF")
+        val c2 = Color.parseColor("#5C8DFF")
+        val c3 = Color.parseColor("#4DD7FF")
+        val c4 = Color.parseColor("#D08CFF")
+        colorAnimator = ValueAnimator.ofObject(ArgbEvaluator(), c1, c2, c3, c4, c1).apply {
+            duration = 4200
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            addUpdateListener { anim ->
+                val color = anim.animatedValue as Int
+                val bg = orbInner.background
+                if (bg is GradientDrawable) {
+                    bg.setColor(color)
+                } else {
+                    orbInner.setBackgroundColor(color)
+                }
+                orbInner.background?.alpha = 220
+            }
             start()
         }
     }

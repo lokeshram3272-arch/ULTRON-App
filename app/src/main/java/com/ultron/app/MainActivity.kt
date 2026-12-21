@@ -1,28 +1,40 @@
 package com.ultron.app
 
 import android.Manifest
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.Voice
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.animation.LinearInterpolator
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.google.android.material.button.MaterialButton
 import com.ultron.app.databinding.ActivityMainBinding
 import java.util.Locale
 import kotlin.concurrent.thread
@@ -37,6 +49,24 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening = false
     private val history = mutableListOf<Pair<String, String>>()
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var orbPulseAnimator: ObjectAnimator? = null
+    private var orbRotateAnimator: ObjectAnimator? = null
+
+    // Mic popup state
+    private var micDialog: AlertDialog? = null
+    private var popupWave: WaveformView? = null
+    private var popupStatus: TextView? = null
+    private var popupLiveText: TextView? = null
+    private var popupProgress: ProgressBar? = null
+    private var popupHint: TextView? = null
+    private var popupListenDot: View? = null
+    private var popupWaitBtn: MaterialButton? = null
+    private var isPopupPaused = false
+    private var popupFinalText: String = ""
+    private var autoSendRunnable: Runnable? = null
+    private var autoSendStartMs: Long = 0L
+    private val autoSendDelayMs = 1400L
 
     private data class AppInfo(val label: String, val packageName: String)
     @Volatile private var installedApps: List<AppInfo> = emptyList()
@@ -56,9 +86,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) startListening() else {
+        if (granted) {
+            showMicPopup()
+        } else {
             appendLog("System: Microphone permission denied.")
-            speak("Microphone permission zaroori hai.")
+            speak("Microphone permission zaroori hai bhai, tabhi main sun paunga.")
         }
     }
 
@@ -100,6 +132,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
+        cancelAutoSend()
+        try { micDialog?.dismiss() } catch (_: Exception) {}
+        micDialog = null
+        stopOrbAnimation()
         try { speechRecognizer?.destroy() } catch (_: Exception) {}
         try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
         super.onDestroy()
@@ -117,14 +153,16 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun setupUi() {
         binding.btnSettings.setOnClickListener { showSettingsDialog() }
-        binding.btnListen.setOnClickListener { if (isListening) stopListening() else ensureMicAndListen() }
+        // Center glowing orb opens full-screen Call Mode (spec)
+        binding.btnListen.setOnClickListener {
+            startActivity(Intent(this, VoiceCallActivity::class.java))
+        }
         binding.btnSend.setOnClickListener { submitTyped() }
         binding.inputCommand.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEND) { submitTyped(); true } else false
         }
-        binding.fabCallOrb.setOnClickListener {
-            startActivity(Intent(this, VoiceCallActivity::class.java))
-        }
+        // Mic FAB opens Jarvis-style compact popup card (spec)
+        binding.fabCallOrb.setOnClickListener { showMicPopup() }
         binding.accessibilityBadge.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
 
         binding.bottomNav.setOnItemSelectedListener { item ->
@@ -137,12 +175,72 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
         }
         binding.bottomNav.selectedItemId = R.id.nav_home
+        startOrbAnimation()
     }
 
     private fun updateAccessibilityBadge() {
         val on = UltronAccessibilityService.isEnabled()
         binding.accessibilityBadge.text = if (on) "Accessibility: ON" else "Accessibility: OFF"
         binding.accessibilityBadge.setTextColor(if (on) Color.parseColor("#7CFFB2") else Color.parseColor("#FFB86B"))
+    }
+
+    private fun startOrbAnimation() {
+        val target = binding.micContainer
+        orbPulseAnimator?.cancel()
+        orbRotateAnimator?.cancel()
+
+        orbPulseAnimator = ObjectAnimator.ofFloat(target, "alpha", 0.78f, 1.0f).apply {
+            duration = 1400
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            start()
+        }
+        // Smooth rotation gives the "living orb" feel; combined with layered drawable it reads as glowing rotation.
+        orbRotateAnimator = ObjectAnimator.ofFloat(binding.btnListen, "rotation", 0f, 360f).apply {
+            duration = 9000
+            repeatMode = ValueAnimator.RESTART
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            start()
+        }
+        // Subtle scale pulse
+        val pulseScaleX = ObjectAnimator.ofFloat(binding.btnListen, "scaleX", 0.96f, 1.04f).apply {
+            duration = 1200
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            start()
+        }
+        val pulseScaleY = ObjectAnimator.ofFloat(binding.btnListen, "scaleY", 0.96f, 1.04f).apply {
+            duration = 1200
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            start()
+        }
+        // Color glow pulse (purple <-> blue)
+        val c1 = Color.parseColor("#B06CFF")
+        val c2 = Color.parseColor("#6F8CFF")
+        val c3 = Color.parseColor("#4DD7FF")
+        val colorAnim = ValueAnimator.ofObject(android.animation.ArgbEvaluator(), c1, c2, c3, c1).apply {
+            duration = 3200
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            addUpdateListener { anim ->
+                val c = anim.animatedValue as Int
+                try { binding.btnListen.backgroundTintList = android.content.res.ColorStateList.valueOf(c) } catch (_: Exception) {}
+            }
+            start()
+        }
+        binding.btnListen.tag = listOf(pulseScaleX, pulseScaleY, colorAnim)
+    }
+
+    private fun stopOrbAnimation() {
+        orbPulseAnimator?.cancel(); orbPulseAnimator = null
+        orbRotateAnimator?.cancel(); orbRotateAnimator = null
+        (binding.btnListen.tag as? List<*>)?.forEach { (it as? ObjectAnimator)?.cancel() }
+        binding.btnListen.tag = null
     }
 
     private fun showSettingsDialog() {
@@ -190,6 +288,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (text.isBlank()) return
         binding.inputCommand.setText("")
         appendLog("You: $text")
+        history.add("user" to text)
+        if (history.size > 60) {
+            val keep = history.takeLast(60).toMutableList()
+            history.clear(); history.addAll(keep)
+        }
         handleCommand(text)
     }
 
@@ -198,27 +301,194 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (granted) startListening() else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
     }
 
-    private fun startListening() {
+    // ---------------- Mic popup (Jarvis-style) ----------------
+    private fun showMicPopup() {
+        if (micDialog?.isShowing == true) return
+        val view = layoutInflater.inflate(R.layout.dialog_mic_popup, null)
+        popupWave = view.findViewById(R.id.waveformView)
+        popupStatus = view.findViewById(R.id.popupStatus)
+        popupLiveText = view.findViewById(R.id.popupLiveText)
+        popupProgress = view.findViewById(R.id.pauseProgress)
+        popupHint = view.findViewById(R.id.popupHint)
+        popupListenDot = view.findViewById(R.id.listenDot)
+        popupWaitBtn = view.findViewById(R.id.btnPopupWait)
+        val cancelBtn = view.findViewById<MaterialButton>(R.id.btnPopupCancel)
+        val sendBtn = view.findViewById<MaterialButton>(R.id.btnPopupSend)
+
+        popupFinalText = ""
+        isPopupPaused = false
+        popupStatus?.text = "Listening..."
+        popupLiveText?.text = "Bolna shuru karo..."
+        popupProgress?.progress = 0
+        popupHint?.text = "Pause to send"
+        popupWaitBtn?.text = "||  Wait"
+        popupWave?.setActive(true)
+
+        val dialog = AlertDialog.Builder(this).setView(view).setCancelable(true).create()
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        dialog.window?.setGravity(Gravity.BOTTOM)
+        dialog.window?.attributes = dialog.window?.attributes?.apply {
+            width = (resources.displayMetrics.widthPixels * 0.94f).toInt()
+            y = 48
+        }
+        dialog.setOnDismissListener {
+            cancelAutoSend()
+            stopPopupListeningInternal()
+            micDialog = null
+            popupWave = null
+            popupStatus = null
+            popupLiveText = null
+            popupProgress = null
+            popupHint = null
+            popupListenDot = null
+            popupWaitBtn = null
+            isPopupPaused = false
+        }
+
+        cancelBtn.setOnClickListener {
+            cancelAutoSend()
+            popupStatus?.text = "Cancelled"
+            stopPopupListeningInternal()
+            dialog.dismiss()
+        }
+        popupWaitBtn?.setOnClickListener {
+            if (isPopupPaused) {
+                // Resume
+                isPopupPaused = false
+                popupWaitBtn?.text = "||  Wait"
+                popupStatus?.text = "Listening..."
+                popupHint?.text = "Pause to send"
+                popupWave?.setActive(true)
+                cancelAutoSend()
+                startPopupListening()
+            } else {
+                // Pause
+                isPopupPaused = true
+                popupWaitBtn?.text = ">>  Resume"
+                popupStatus?.text = "Paused"
+                popupHint?.text = "Tap Resume to continue, or Send"
+                popupWave?.setActive(false)
+                cancelAutoSend()
+                stopPopupListeningInternal()
+            }
+        }
+        sendBtn.setOnClickListener {
+            val text = popupFinalText.trim()
+            cancelAutoSend()
+            stopPopupListeningInternal()
+            dialog.dismiss()
+            if (text.isNotBlank()) {
+                submitRecognizedText(text)
+            } else {
+                speak("Kuch bola nahi gaya.")
+            }
+        }
+
+        micDialog = dialog
+        dialog.show()
+        ensurePopupMicAndStart()
+    }
+
+    private fun ensurePopupMicAndStart() {
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (granted) startPopupListening() else {
+            micDialog?.dismiss()
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun startPopupListening() {
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            appendLog("System: SpeechRecognizer not available.")
+            popupStatus?.text = "Speech recognizer unavailable"
+            popupLiveText?.text = "Is device par speech recognizer available nahi hai."
             speak("Speech recognizer available nahi hai.")
             return
         }
         if (speechRecognizer == null) {
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
                 setRecognitionListener(object : android.speech.RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) { isListening = true; binding.statusText.text = "Listening..."; binding.btnListen.text = "STOP" }
-                    override fun onBeginningOfSpeech() {}
-                    override fun onRmsChanged(rmsdB: Float) {}
-                    override fun onBufferReceived(buffer: ByteArray?) {}
-                    override fun onEndOfSpeech() { isListening = false; binding.btnListen.text = "TAP TO TALK" }
-                    override fun onError(error: Int) { isListening = false; binding.btnListen.text = "TAP TO TALK"; binding.statusText.text = "Ready. Tap to talk."; appendLog("STT: $error") }
-                    override fun onResults(results: Bundle?) {
-                        isListening = false; binding.btnListen.text = "TAP TO TALK"; binding.statusText.text = "Ready. Tap to talk."
-                        val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
-                        if (text.isNotBlank()) { appendLog("You: $text"); handleCommand(text) } else speak("Kuch suna nahi.")
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        isListening = true
+                        runOnUiThread {
+                            if (micDialog?.isShowing == true && !isPopupPaused) {
+                                popupStatus?.text = "Listening..."
+                                popupHint?.text = "Pause to send"
+                                popupWave?.setActive(true)
+                            }
+                            binding.statusText.text = "Listening..."
+                        }
                     }
-                    override fun onPartialResults(partialResults: Bundle?) {}
+                    override fun onBeginningOfSpeech() { cancelAutoSend(); runOnUiThread { popupProgress?.progress = 0 } }
+                    override fun onRmsChanged(rmsdB: Float) {
+                        val level = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                        runOnUiThread { popupWave?.pushLevel(level) }
+                    }
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() {
+                        isListening = false
+                        runOnUiThread {
+                            if (micDialog?.isShowing == true && !isPopupPaused) {
+                                popupStatus?.text = "Processing..."
+                                popupWave?.setActive(false)
+                            }
+                        }
+                    }
+                    override fun onError(error: Int) {
+                        isListening = false
+                        runOnUiThread {
+                            binding.statusText.text = "Ready. Tap to talk."
+                            if (micDialog?.isShowing == true && !isPopupPaused) {
+                                when (error) {
+                                    SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                                        popupStatus?.text = "Listening..."
+                                        popupWave?.setActive(true)
+                                        // gentle restart
+                                        uiHandler.postDelayed({ if (micDialog?.isShowing == true && !isPopupPaused) startPopupListening() }, 700)
+                                    }
+                                    SpeechRecognizer.ERROR_CLIENT -> {
+                                        // ignore spurious client errors during restart
+                                    }
+                                    else -> {
+                                        popupStatus?.text = "Didn't catch that..."
+                                        popupWave?.setActive(true)
+                                        uiHandler.postDelayed({ if (micDialog?.isShowing == true && !isPopupPaused) startPopupListening() }, 900)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    override fun onResults(results: Bundle?) {
+                        isListening = false
+                        val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
+                        runOnUiThread {
+                            binding.statusText.text = "Ready. Tap to talk."
+                            if (text.isNotBlank()) {
+                                popupFinalText = text
+                                popupLiveText?.text = ""$text""
+                                popupStatus?.text = "Heard you"
+                                popupWave?.setActive(false)
+                                if (micDialog?.isShowing == true && !isPopupPaused) {
+                                    startAutoSendCountdown()
+                                }
+                            } else {
+                                if (micDialog?.isShowing == true && !isPopupPaused) {
+                                    popupStatus?.text = "Listening..."
+                                    popupWave?.setActive(true)
+                                    uiHandler.postDelayed({ if (micDialog?.isShowing == true && !isPopupPaused) startPopupListening() }, 500)
+                                }
+                            }
+                        }
+                    }
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
+                        if (text.isNotBlank()) {
+                            runOnUiThread {
+                                popupFinalText = text
+                                popupLiveText?.text = text
+                                popupStatus?.text = "Listening..."
+                            }
+                        }
+                    }
                     override fun onEvent(eventType: Int, params: Bundle?) {}
                 })
             }
@@ -228,9 +498,71 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "hi-IN")
             putExtra(RecognizerIntent.EXTRA_SUPPORTED_LANGUAGES, arrayListOf("hi-IN", "en-IN", "mr-IN", "en-US"))
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
         }
-        try { speechRecognizer?.startListening(i) } catch (e: Exception) { appendLog("STT error: ${e.message}"); speak("Mic start nahi ho paya.") }
+        try {
+            speechRecognizer?.startListening(i)
+        } catch (e: Exception) {
+            popupStatus?.text = "Mic start nahi ho paya"
+            appendLog("STT error: ${e.message}")
+        }
+    }
+
+    private fun stopPopupListeningInternal() {
+        try { speechRecognizer?.stopListening() } catch (_: Exception) {}
+        try { speechRecognizer?.cancel() } catch (_: Exception) {}
+        isListening = false
+    }
+
+    private fun startAutoSendCountdown() {
+        cancelAutoSend()
+        autoSendStartMs = android.os.SystemClock.uptimeMillis()
+        popupProgress?.progress = 0
+        popupHint?.text = "Pause to send"
+        val tick = object : Runnable {
+            override fun run() {
+                val elapsed = android.os.SystemClock.uptimeMillis() - autoSendStartMs
+                val p = ((elapsed.toFloat() / autoSendDelayMs.toFloat()) * 100f).toInt().coerceIn(0, 100)
+                popupProgress?.progress = p
+                if (elapsed >= autoSendDelayMs) {
+                    popupProgress?.progress = 100
+                    val text = popupFinalText.trim()
+                    val dialog = micDialog
+                    cancelAutoSend()
+                    stopPopupListeningInternal()
+                    dialog?.dismiss()
+                    if (text.isNotBlank()) submitRecognizedText(text)
+                } else {
+                    uiHandler.postDelayed(this, 40L)
+                }
+            }
+        }
+        autoSendRunnable = tick
+        uiHandler.post(tick)
+    }
+
+    private fun cancelAutoSend() {
+        autoSendRunnable?.let { uiHandler.removeCallbacks(it) }
+        autoSendRunnable = null
+        popupProgress?.progress = 0
+    }
+
+    private fun submitRecognizedText(text: String) {
+        val clean = text.trim()
+        if (clean.isBlank()) return
+        appendLog("You: $clean")
+        history.add("user" to clean)
+        if (history.size > 60) {
+            val keep = history.takeLast(60).toMutableList()
+            history.clear(); history.addAll(keep)
+        }
+        handleCommand(clean)
+    }
+
+    private fun startListening() {
+        // Fallback simple listen (used by permission callback); prefer popup flow.
+        showMicPopup()
     }
 
     private fun stopListening() {
@@ -285,18 +617,17 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             t.contains("scroll down") || t.contains("neeche scroll") || t.contains("niche scroll") -> { reply(doScroll("down")); return }
             t.contains("scroll up") || t.contains("upar scroll") -> { reply(doScroll("up")); return }
             t.startsWith("type ") || t.startsWith("likho ") -> {
-                val toType = raw.replace(Regex("^(type|likho)\\s+", RegexOption.IGNORE_CASE), "").trim()
+                val toType = raw.replace(Regex("""^(type|likho)\s+""", RegexOption.IGNORE_CASE), "").trim()
                 reply(doType(toType)); return
             }
         }
 
-        // Fallback: if it looks like an app name, try launching it; else chat.
+        // Fallback: if it looks like an app name, try launching it; else ask Gemini.
         val launched = openAppByName(raw)
         if (!launched.startsWith("Mujhe")) {
             reply(launched)
         } else {
-            val msg = "Samajh gaya: $raw. Main abhi commands like home/back, torch on/off, open app, YouTube search/play kar sakta hoon."
-            reply(msg)
+            askGemini(raw)
         }
     }
 
@@ -304,13 +635,37 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val clean = text.ifBlank { "Done." }
         binding.statusText.text = "Ready. Tap to talk."
         appendLog("Ultron: $clean")
-        history.add("user" to (history.lastOrNull()?.second ?: ""))
-        // keep simple history of last replies
+        history.add("assistant" to clean)
         if (history.size > 60) {
             val keep = history.takeLast(60).toMutableList()
             history.clear(); history.addAll(keep)
         }
         speak(clean)
+    }
+
+    private fun askGemini(prompt: String) {
+        val key = Prefs.getApiKey(this)
+        if (key.isBlank()) {
+            reply("Bhai, Gemini API key missing hai. Settings me aistudio.google.com se free key paste kar do, phir main full smart friend mode me baat karunga.")
+            showSettingsDialog()
+            return
+        }
+        binding.statusText.text = "Ultron soch raha hai..."
+        GeminiClient.generateReply(
+            apiKey = key,
+            userText = prompt,
+            onResult = { text -> reply(text) },
+            onError = { err ->
+                val msg = when {
+                    err == "MISSING_KEY" -> "Bhai, Gemini API key missing hai. Settings me aistudio.google.com se free key paste kar do."
+                    err.startsWith("NETWORK:") -> "Network thoda gadbad lag raha hai. Ek baar internet check karke phir se bolna."
+                    err.contains("API key", true) || err.contains("PERMISSION", true) || err.contains("UNAUTH", true) ->
+                        "API key ka issue lag raha hai. Settings me sahi Gemini key paste karo (aistudio.google.com)."
+                    else -> "Abhi thoda issue aa gaya: ${err.take(120)}. Ek minute baad try karte hain."
+                }
+                reply(msg)
+            }
+        )
     }
 
     private fun isHomeCommand(t: String): Boolean {
@@ -399,7 +754,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun normalize(s: String): String = s.lowercase(Locale.getDefault())
         .replace(Regex("[^a-z0-9\\u0900-\\u097F ]"), " ")
-        .replace(Regex("\\s+"), " ").trim()
+        .replace(Regex("""\s+"""), " ").trim()
 
     private fun score(query: String, candidate: String): Int {
         val q = normalize(query); val c = normalize(candidate)
@@ -416,8 +771,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun extractOpenAppName(raw: String): String? {
         val t = raw.trim()
-        val m = Regex("(?i)^(?:open|launch|kholo|chalao|start)\\s+(.+)$").find(t) ?: return null
-        val name = m.groupValues[1].trim().replace(Regex("(?i)\\s+app$"), "").trim()
+        val m = Regex("""(?i)^(?:open|launch|kholo|chalao|start)\s+(.+)$""").find(t) ?: return null
+        val name = m.groupValues[1].trim().replace(Regex("""(?i)\s+app$"""), "").trim()
         return name.ifBlank { null }
     }
 
@@ -426,7 +781,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             "yt" to "youtube", "you tube" to "youtube", "insta" to "instagram",
             "wp" to "whatsapp", "wa" to "whatsapp", "tg" to "telegram", "gpay" to "google pay"
         )
-        val cleaned = requested.trim().replace(Regex("(?i)^(open|launch|kholo|chalao|start)\\s+"), "")
+        val cleaned = requested.trim().replace(Regex("""(?i)^(open|launch|kholo|chalao|start)\s+"""), "")
         if (cleaned.isBlank()) return "Kaunsa app kholna hai?"
         val q = aliases[normalize(cleaned)] ?: normalize(cleaned)
 
@@ -455,11 +810,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val m = p.find(t) ?: continue
             val q = m.groupValues[1]
                 .replace(Regex("(?i)\\b(search|karo|kar do|dikhao|play|chalao|bajao|chala do|baja do|video|song|gaana|on|youtube)\\b"), " ")
-                .replace(Regex("\\s+"), " ").trim()
+                .replace(Regex("""\s+"""), " ").trim()
             if (q.isNotBlank() && !q.equals("youtube", true)) return q
         }
         return t.replace(Regex("(?i)\\b(youtube|search|karo|kar do|dikhao|play|chalao|bajao|pe|par|video|song|gaana)\\b"), " ")
-            .replace(Regex("\\s+"), " ").trim()
+            .replace(Regex("""\s+"""), " ").trim()
     }
 
     private fun openYouTubeSearch(query: String): String {

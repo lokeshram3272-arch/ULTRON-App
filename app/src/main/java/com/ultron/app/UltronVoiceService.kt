@@ -43,6 +43,7 @@ class UltronVoiceService : Service() {
         const val ACTION_COMMAND_RESULT = "com.ultron.app.action.COMMAND_RESULT"
         const val EXTRA_COMMAND = "extra_command"
         const val EXTRA_RESULT = "extra_result"
+        const val EXTRA_SPOKEN = "extra_spoken"
 
         // Actions/extras used by VoiceCallActivity
         const val ACTION_START_LISTEN = "com.ultron.app.action.START_LISTEN" // alias of ACTION_START
@@ -351,27 +352,35 @@ class UltronVoiceService : Service() {
         updateNotification("Command: ${command.take(60)}")
         broadcastState(listening = true, status = "Processing...", heard = command)
 
-        val result = try {
-            router.processCommand(command)
-        } catch (e: Exception) {
-            "Error: ${e.message}"
-        }
-        Log.i(TAG, "Result: $result")
-        updateNotification(result.take(100))
-        broadcastState(listening = shouldListen.get() && !isMuted, status = result.take(80), heard = command)
+        // Smart hybrid brain (action or friendly chat). Async for chat replies.
+        router.handleUserMessage(command) { result ->
+            val finalText = result.text.ifBlank { "Main yahin hoon, batao na." }
+            Log.i(TAG, "Result: $finalText")
+            updateNotification(finalText.take(100))
 
-        // Broadcast result to UI (MainActivity can listen).
-        val b = Intent(ACTION_COMMAND_RESULT).apply {
-            setPackage(packageName)
-            putExtra(EXTRA_COMMAND, command)
-            putExtra(EXTRA_RESULT, result)
-        }
-        sendBroadcast(b)
+            // Speak reply out loud (works even if UI not visible)
+            if (result.speak && !isManuallyStopped) {
+                broadcastState(listening = shouldListen.get() && !isMuted, status = "Speaking...", heard = command)
+                UltronTts.speak(applicationContext, finalText) {
+                    if (!isManuallyStopped && shouldListen.get() && !isMuted) {
+                        broadcastState(listening = true, status = "Listening...", heard = "")
+                        updateNotification("Sun raha hoon...")
+                    } else {
+                        broadcastState(listening = shouldListen.get() && !isMuted, status = if (isMuted) "Muted" else "Stopped", heard = "")
+                    }
+                }
+            } else {
+                broadcastState(listening = shouldListen.get() && !isMuted, status = finalText.take(80), heard = command)
+            }
 
-        // Return to listening state if still active.
-        if (shouldListen.get() && !isMuted && !isManuallyStopped) {
-            broadcastState(listening = true, status = "Listening...", heard = "")
-            updateNotification("Sun raha hoon...")
+            // Broadcast result to UI (MainActivity can listen). Mark as spoken so UI won't double-speak.
+            val b = Intent(ACTION_COMMAND_RESULT).apply {
+                setPackage(packageName)
+                putExtra(EXTRA_COMMAND, command)
+                putExtra(EXTRA_RESULT, finalText)
+                putExtra(EXTRA_SPOKEN, result.speak)
+            }
+            sendBroadcast(b)
         }
     }
 

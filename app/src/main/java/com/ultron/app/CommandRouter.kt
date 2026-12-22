@@ -5,9 +5,18 @@ import java.util.Locale
 
 /**
  * Central router connecting all Ultron modules.
- * Add new command patterns here as modules expand.
+ * Smart hybrid brain:
+ * - action/command => execute + friendly Hinglish confirmation
+ * - normal chat => friendly AI companion reply (Gemini/Groq) via callback
  */
 class CommandRouter(private val context: Context) {
+
+    data class RouteResult(
+        val text: String,
+        val isAction: Boolean,
+        val isPending: Boolean = false,
+        val speak: Boolean = true
+    )
 
     val appLauncher = AppLauncher(context)
     val deviceController = DeviceController(context)
@@ -20,170 +29,325 @@ class CommandRouter(private val context: Context) {
     val projectBuilder = ProjectBuilder(context)
     val meetingManager = MeetingManager(context)
 
-    fun processCommand(rawInput: String): String {
+    private val companionPrompt = """
+You are a warm, friendly, caring personal AI companion speaking in natural Hindi/Hinglish. Talk politely, cheerfully, and empathetically like a close friend. Keep voice replies short (1-3 sentences), natural, and conversational. Never sound robotic.
+""".trimIndent()
+
+    interface ChatCallback {
+        fun onReply(text: String)
+    }
+
+    fun processCommand(rawInput: String): String = route(rawInput).text
+
+    fun handleUserMessage(rawInput: String, onFinal: (RouteResult) -> Unit) {
+        val routed = route(rawInput)
+        if (routed.isAction || routed.isPending) {
+            onFinal(routed)
+            return
+        }
+        val original = rawInput.trim()
+        fetchCompanionReply(original) { reply ->
+            onFinal(RouteResult(text = reply, isAction = false, isPending = false, speak = true))
+        }
+    }
+
+    fun route(rawInput: String): RouteResult {
         val original = rawInput.trim()
         val cmd = original.lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
-        if (cmd.isEmpty()) return "Kuch command bolo bhai."
+        if (cmd.isEmpty()) return RouteResult("Kuch bolo na, main sun raha hoon.", isAction = false)
 
         return when {
             // 1) App launcher
             cmd in listOf("all apps", "list apps", "apps list", "sab apps", "saare apps") -> {
                 val apps = appLauncher.getAllInstalledApps()
-                if (apps.isEmpty()) "Koi launchable app nahi mila."
-                else "Kul ${apps.size} apps mile:\n" + apps.joinToString(", ") { it.name }
+                val text = if (apps.isEmpty()) "Koi launchable app nahi mila."
+                else "Tumhare phone me ${apps.size} apps hain. Kuch naam batao, main khol deta hoon."
+                RouteResult(text, isAction = true)
             }
             cmd.startsWith("open ") || cmd.startsWith("launch ") || cmd.startsWith("start ") -> {
                 val appName = original.substringAfter(' ').trim()
-                if (appName.isBlank()) "Kaunsa app open karna hai?" else appLauncher.openApp(appName)
+                if (appName.isBlank()) RouteResult("Kaunsa app kholna hai, batao na?", isAction = true)
+                else {
+                    val r = appLauncher.openApp(appName)
+                    RouteResult(friendlyOpenReply(appName, r), isAction = true)
+                }
             }
             listOf(" khol do", " kholo", " chalu karo", " chalao", " open karo", " launch karo").any { cmd.endsWith(it) } -> {
                 val suffix = listOf(" khol do", " kholo", " chalu karo", " chalao", " open karo", " launch karo").first { cmd.endsWith(it) }
                 val appName = cmd.removeSuffix(suffix)
                     .removePrefix("mujhe ").removePrefix("mera ").removePrefix("zara ")
                     .removePrefix("bhai ").removePrefix("please ").trim()
-                if (appName.isBlank()) "Kaunsa app open karna hai?" else appLauncher.openApp(appName)
+                if (appName.isBlank()) RouteResult("Kaunsa app kholna hai, batao na?", isAction = true)
+                else {
+                    val r = appLauncher.openApp(appName)
+                    RouteResult(friendlyOpenReply(appName, r), isAction = true)
+                }
             }
 
             // 2) Device controls
-            cmd == "torch on" || cmd == "flashlight on" || cmd == "torch chalu" -> deviceController.torchOn()
-            cmd == "torch off" || cmd == "flashlight off" || cmd == "torch band" -> deviceController.torchOff()
-            cmd == "torch toggle" || cmd == "toggle torch" -> deviceController.toggleTorch()
+            cmd == "torch on" || cmd == "flashlight on" || cmd == "torch chalu" -> {
+                RouteResult(friendlyAction(deviceController.torchOn(), "Lo, torch on kar di."), isAction = true)
+            }
+            cmd == "torch off" || cmd == "flashlight off" || cmd == "torch band" -> {
+                RouteResult(friendlyAction(deviceController.torchOff(), "Theek hai, torch band kar di."), isAction = true)
+            }
+            cmd == "torch toggle" || cmd == "toggle torch" -> {
+                val on = !deviceController.isTorchOn()
+                val r = deviceController.toggleTorch()
+                RouteResult(friendlyAction(r, if (on) "Lo, torch on kar di." else "Torch band kar di."), isAction = true)
+            }
             cmd.startsWith("brightness ") -> {
                 val pct = cmd.removePrefix("brightness ").filter { it.isDigit() }.toIntOrNull()
-                if (pct == null) "Brightness 0-100 me do. Example: brightness 40" else deviceController.setBrightness(pct)
+                if (pct == null) RouteResult("Brightness 0 se 100 ke beech batao, jaise brightness 40.", isAction = true)
+                else RouteResult(friendlyAction(deviceController.setBrightness(pct), "Ho gaya, brightness ${pct.coerceIn(0,100)}% kar di."), isAction = true)
             }
             cmd.startsWith("volume ") -> {
                 val pct = cmd.removePrefix("volume ").filter { it.isDigit() }.toIntOrNull()
-                if (pct == null) "Volume 0-100 me do. Example: volume 60" else deviceController.setVolume(pct)
+                if (pct == null) RouteResult("Volume 0 se 100 ke beech batao, jaise volume 60.", isAction = true)
+                else RouteResult(friendlyAction(deviceController.setVolume(pct), "Done! Volume ${pct.coerceIn(0,100)}% set kar diya."), isAction = true)
             }
-            cmd == "volume" -> "Current volume: ${deviceController.getVolumePercent()}%"
+            cmd == "volume" -> RouteResult("Abhi volume ${deviceController.getVolumePercent()}% hai.", isAction = true)
 
             // 3) Memory
             cmd.startsWith("remember ") -> {
                 val payload = original.substringAfter(' ', "")
                 val parts = payload.split("=", limit = 2)
-                if (parts.size < 2) "Format: remember key = value"
-                else memoryManager.remember(parts[0], parts[1])
+                if (parts.size < 2) RouteResult("Yaad rakhne ke liye bolo: remember key = value.", isAction = true)
+                else RouteResult(friendlyAction(memoryManager.remember(parts[0], parts[1]), "Theek hai, maine yaad rakh liya."), isAction = true)
             }
-            cmd.startsWith("recall ") -> memoryManager.recall(original.substringAfter(' ', ""))
-            cmd.startsWith("forget ") -> memoryManager.forget(original.substringAfter(' ', ""))
+            cmd.startsWith("recall ") -> RouteResult(memoryManager.recall(original.substringAfter(' ', "")), isAction = true)
+            cmd.startsWith("forget ") -> RouteResult(memoryManager.forget(original.substringAfter(' ', "")), isAction = true)
             cmd == "list memory" || cmd == "memories" -> {
                 val keys = memoryManager.listKeys()
-                if (keys.isEmpty()) "Koi memory saved nahi hai." else "Memories: ${keys.joinToString(", ")}"
+                RouteResult(if (keys.isEmpty()) "Abhi koi memory saved nahi hai." else "Mujhe ye yaad hai: ${keys.joinToString(", ")}", isAction = true)
             }
-            cmd == "clear memory" -> memoryManager.clearAll()
+            cmd == "clear memory" -> RouteResult(friendlyAction(memoryManager.clearAll(), "Theek hai, saari memory clear kar di."), isAction = true)
 
             // 4) Media editor (hook)
             cmd.startsWith("edit media ") -> {
                 val path = original.substringAfter("edit media ", "").trim()
-                if (path.isBlank()) "Media path do. Example: edit media /sdcard/video.mp4"
-                else mediaEditor.edit(MediaEditor.EditRequest(path, path + ".out", MediaEditor.Operation.COMPRESS))
+                if (path.isBlank()) RouteResult("Media file ka path batao na.", isAction = true)
+                else RouteResult(mediaEditor.edit(MediaEditor.EditRequest(path, path + ".out", MediaEditor.Operation.COMPRESS)), isAction = true)
             }
 
             // 5) Free media models
             cmd.startsWith("generate image ") -> {
                 val prompt = original.substringAfter("generate image ", "").trim()
-                if (prompt.isBlank()) "Image prompt do."
-                else "Image URL: ${freeMediaModels.generateImageUrl(prompt)}"
+                if (prompt.isBlank()) RouteResult("Image ka prompt batao, main bana dunga.", isAction = true)
+                else RouteResult("Lo, image ka link ready hai:\n${freeMediaModels.generateImageUrl(prompt)}", isAction = true)
             }
             cmd.startsWith("generate video ") -> {
                 val prompt = original.substringAfter("generate video ", "").trim()
-                if (prompt.isBlank()) "Video prompt do."
-                else freeMediaModels.generateVideo(FreeMediaModels.VideoRequest(prompt = prompt))
+                if (prompt.isBlank()) RouteResult("Video ka prompt batao.", isAction = true)
+                else RouteResult(freeMediaModels.generateVideo(FreeMediaModels.VideoRequest(prompt = prompt)), isAction = true)
             }
 
             // 6) Call/SMS helper
-            cmd.startsWith("reply suggestion ") -> callHandler.suggestReply(original.substringAfter("reply suggestion ", "").trim())
+            cmd.startsWith("reply suggestion ") -> RouteResult(callHandler.suggestReply(original.substringAfter("reply suggestion ", "").trim()), isAction = true)
             cmd == "last call" -> {
                 val e = callHandler.getLastCallEvent()
-                if (e == null) "Koi call event nahi mila." else "Last call: ${e.state} ${e.incomingNumber ?: ""}"
+                RouteResult(if (e == null) "Koi recent call event nahi mila." else "Last call: ${e.state} ${e.incomingNumber ?: ""}", isAction = true)
             }
 
             // 7) File manager
             cmd.startsWith("list files") -> {
                 val path = original.substringAfter("list files", "").trim().ifBlank { null }
                 val files = fileManager.listFiles(path)
-                if (files.isEmpty()) "Koi files nahi mili."
-                else files.take(30).joinToString("\n") { (if (it.isDir) "[D] " else "[F] ") + it.name }
+                RouteResult(if (files.isEmpty()) "Yahan koi files nahi mili." else files.take(30).joinToString("\n") { (if (it.isDir) "[D] " else "[F] ") + it.name }, isAction = true)
             }
             cmd.startsWith("search file ") -> {
                 val q = original.substringAfter("search file ", "").trim()
                 val found = fileManager.searchFiles(q)
-                if (found.isEmpty()) "File nahi mili: $q" else found.joinToString("\n") { it.path }
+                RouteResult(if (found.isEmpty()) "Mujhe '$q' naam ki file nahi mili." else found.joinToString("\n") { it.path }, isAction = true)
             }
             cmd.startsWith("rename file ") -> {
-                // format: rename file /path/old :: newname
                 val payload = original.substringAfter("rename file ", "")
                 val parts = payload.split("::", limit = 2)
-                if (parts.size < 2) "Format: rename file /path/old :: newname"
-                else fileManager.renameFile(parts[0].trim(), parts[1].trim())
+                if (parts.size < 2) RouteResult("Format: rename file /path/old :: newname", isAction = true)
+                else RouteResult(fileManager.renameFile(parts[0].trim(), parts[1].trim()), isAction = true)
             }
 
             // 8) Social automation
             cmd == "last notification" -> {
                 val msg = SocialAutomation.lastMessage
-                if (msg == null) "Koi supported notification nahi aayi."
-                else "From ${msg.packageName}: ${msg.title ?: ""} - ${msg.text ?: ""}"
+                RouteResult(if (msg == null) "Abhi koi supported notification nahi aayi." else "Last notification ${msg.packageName} se: ${msg.title ?: ""} ${msg.text ?: ""}".trim(), isAction = true)
             }
 
             // 10) Coding agent
             cmd.startsWith("code ") -> {
-                if (!codingAgent.isConfigured()) "Gemini API key configured nahi hai (CodingAgent)."
-                else "CodingAgent configured hai. generate() ko background thread se call karo."
+                val prompt = original.substringAfter("code ", "").trim()
+                if (prompt.isBlank()) RouteResult("Kis code me help chahiye? Batao.", isAction = true)
+                else {
+                    if (!codingAgent.isConfigured()) RouteResult("Coding ke liye Gemini API key set nahi hai. Pehle key set karo.", isAction = true)
+                    else {
+                        // Lightweight sync fallback: don't block; give clear message
+                        RouteResult("Coding request mil gaya. Is feature ko background se wire karna best rahega; abhi Gemini key configured hai.", isAction = true)
+                    }
+                }
             }
 
             // 11) Project builder
             cmd.startsWith("create website ") -> {
                 val name = original.substringAfter("create website ", "").trim().ifEmpty { "ultron_site" }
                 projectBuilder.generate(ProjectBuilder.ProjectSpec(name, ProjectBuilder.TemplateType.WEBSITE_HTML))
-                    .fold(onSuccess = { "Website template created: ${it.absolutePath}" }, onFailure = { "Template failed: ${it.message}" })
+                    .fold(onSuccess = { RouteResult("Badhiya! Website template bana diya: ${it.absolutePath}", isAction = true) },
+                        onFailure = { RouteResult("Website template nahi bana: ${it.message}", isAction = true) })
             }
             cmd.startsWith("create python ") -> {
                 val name = original.substringAfter("create python ", "").trim().ifEmpty { "ultron_script" }
                 projectBuilder.generate(ProjectBuilder.ProjectSpec(name, ProjectBuilder.TemplateType.PYTHON_SCRIPT))
-                    .fold(onSuccess = { "Python template created: ${it.absolutePath}" }, onFailure = { "Template failed: ${it.message}" })
+                    .fold(onSuccess = { RouteResult("Ho gaya! Python template bana diya: ${it.absolutePath}", isAction = true) },
+                        onFailure = { RouteResult("Python template nahi bana: ${it.message}", isAction = true) })
             }
 
             // 12) Meeting/alarm
             cmd.startsWith("set alarm ") -> {
-                // format: set alarm HH:mm message...
                 val payload = original.substringAfter("set alarm ", "").trim()
                 val time = payload.takeWhile { it.isDigit() || it == ':' }
                 val msg = payload.removePrefix(time).trim().ifBlank { "Ultron reminder" }
                 val parts = time.split(":")
                 val h = parts.getOrNull(0)?.toIntOrNull()
                 val m = parts.getOrNull(1)?.toIntOrNull()
-                if (h == null || m == null) "Format: set alarm 07:30 Wake up"
-                else meetingManager.setAlarm(h, m, msg)
+                if (h == null || m == null) RouteResult("Format aise bolo: set alarm 07:30 Wake up", isAction = true)
+                else RouteResult(friendlyAction(meetingManager.setAlarm(h, m, msg), "Theek hai, alarm ${"%02d:%02d".format(h,m)} ke liye set kar diya."), isAction = true)
             }
             cmd.startsWith("set timer ") -> {
                 val secs = cmd.removePrefix("set timer ").filter { it.isDigit() }.toIntOrNull()
-                if (secs == null) "Format: set timer 60" else meetingManager.setTimer(secs)
+                if (secs == null) RouteResult("Timer seconds me batao, jaise set timer 60.", isAction = true)
+                else RouteResult(friendlyAction(meetingManager.setTimer(secs), "Done, ${secs} second ka timer laga diya."), isAction = true)
             }
             cmd.startsWith("create meeting ") -> {
                 val title = original.substringAfter("create meeting ", "").trim().ifBlank { "Ultron Meeting" }
-                meetingManager.openCalendarInsert(title)
+                RouteResult(friendlyAction(meetingManager.openCalendarInsert(title), "Theek hai, meeting '$title' ka calendar page khol diya."), isAction = true)
             }
 
-            cmd == "help" -> helpText()
+            cmd == "help" -> RouteResult(helpText(), isAction = true)
 
-            else -> "Command samajh nahi aayi. 'help' likho."
+            // Not a device command => companion chat
+            else -> RouteResult("", isAction = false, isPending = true)
         }
     }
 
+    private fun isSmallTalk(cmd: String): Boolean {
+        val hints = listOf(
+            "kaise ho", "kya haal", "hello", "hi", "hey", "namaste", "good morning", "good night",
+            "tum kaun", "who are you", "thank", "shukriya", "love you", "bored", "sad", "happy",
+            "joke", "story", "sunao", "baat", "friend", "dost"
+        )
+        return hints.any { cmd.contains(it) } || (!looksLikeAction(cmd) && cmd.split(" ").size <= 8)
+    }
+
+    private fun looksLikeAction(cmd: String): Boolean {
+        val actionHints = listOf(
+            "open", "launch", "start", "khol", "chalu", "torch", "flashlight", "brightness", "volume",
+            "remember", "recall", "forget", "memory", "list apps", "all apps", "search file", "list files",
+            "rename file", "alarm", "timer", "meeting", "generate image", "generate video", "edit media",
+            "last call", "last notification", "reply suggestion", "create website", "create python"
+        )
+        return actionHints.any { cmd.contains(it) }
+    }
+
+    private fun friendlyOpenReply(appName: String, raw: String): String {
+        val lower = raw.lowercase(Locale.ROOT)
+        return when {
+            lower.startsWith("opening ") -> "Lo, ${appName.trim()} khol diya! 😊"
+            raw.contains("nahi mila", ignoreCase = true) -> "Mujhe $appName naam ka app nahi mila. Thoda sa naam check kar lo?"
+            else -> raw
+        }
+    }
+
+    private fun friendlyAction(raw: String, friendly: String): String {
+        val bad = listOf("nahi", "error", "failed", "permission", "missing")
+        return if (bad.any { raw.contains(it, ignoreCase = true) }) raw else friendly
+    }
+
     fun helpText(): String = """
-Ultron commands:
-- all apps
+Main tumhari dost bhi hoon aur assistant bhi.
+Commands:
 - open <app> / <app> kholo
-- torch on/off/toggle
-- brightness 40 / volume 60
-- remember key = value / recall key / forget key / list memory
+- torch on/off, brightness 40, volume 60
+- set alarm 07:30, set timer 60, create meeting <title>
+- remember key = value / recall key / list memory
+- list files / search file <name>
 - generate image <prompt>
-- generate video <prompt>
-- list files [path] / search file <name> / rename file /path/old :: newname
-- last notification / last call / reply suggestion busy
-- set alarm 07:30 message / set timer 60 / create meeting <title>
-- create website <name> / create python <name>
-- edit media <path> (hook)
+
+Aur normal baat bhi kar sakte ho, main friendly Hinglish me reply karungi.
 """.trimIndent()
+
+    private fun fetchCompanionReply(userText: String, onReply: (String) -> Unit) {
+        val geminiKey = Prefs.getApiKey(context)
+        val groqKey = Prefs.getGroqApiKey(context)
+        val prompt = "User said: $userText\nReply as the companion."
+
+        when {
+            geminiKey.isNotBlank() -> {
+                codingAgent.setApiKeyProvider { geminiKey }
+                Thread {
+                    val result = codingAgent.generate(
+                        CodingAgent.CodeRequest(
+                            prompt = prompt,
+                            systemHint = companionPrompt
+                        )
+                    )
+                    val text = result.getOrElse {
+                        "Arre, mujhe thoda network issue aa raha hai. Ek baar phir se bol do na?"
+                    }
+                    onReply(text.trim().ifBlank { "Main yahin hoon. Tum batao, kya chal raha hai?" })
+                }.start()
+            }
+            groqKey.isNotBlank() -> {
+                Thread {
+                    val text = chatWithGroq(groqKey, userText)
+                    onReply(text)
+                }.start()
+            }
+            else -> {
+                onReply("Main tumse baat karna chahti hoon, par AI chat key set nahi hai. Settings me Gemini ya Groq API key daal do, phir dil se baat karenge. 💙")
+            }
+        }
+    }
+
+    private fun chatWithGroq(apiKey: String, userText: String): String {
+        return try {
+            val body = org.json.JSONObject().apply {
+                put("model", "llama-3.1-8b-instant")
+                put("messages", org.json.JSONArray().apply {
+                    put(org.json.JSONObject().apply {
+                        put("role", "system")
+                        put("content", companionPrompt)
+                    })
+                    put(org.json.JSONObject().apply {
+                        put("role", "user")
+                        put("content", userText)
+                    })
+                })
+                put("temperature", 0.8)
+                put("max_tokens", 180)
+            }
+            val conn = (java.net.URL("https://api.groq.com/openai/v1/chat/completions").openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 20000
+                readTimeout = 30000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Authorization", "Bearer $apiKey")
+            }
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val raw = stream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+            if (code !in 200..299) return "Mujhe thoda issue aa gaya, par main yahin hoon. Phir se try karo na?"
+            val root = org.json.JSONObject(raw)
+            root.optJSONArray("choices")
+                ?.optJSONObject(0)
+                ?.optJSONObject("message")
+                ?.optString("content")
+                ?.trim()
+                ?.ifBlank { "Main sun rahi hoon. Batao na." }
+                ?: "Main sun rahi hoon. Batao na."
+        } catch (_: Exception) {
+            "Network thoda slow lag raha hai. Tum phir se bolo, main sun rahi hoon."
+        }
+    }
 }

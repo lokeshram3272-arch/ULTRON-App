@@ -1,16 +1,15 @@
 package com.ultron.app
 
 import android.Manifest
+import android.animation.AnimatorSet
+import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -20,6 +19,7 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
@@ -33,7 +33,6 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import kotlin.math.min
 
 class MainActivity : AppCompatActivity() {
 
@@ -45,7 +44,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var micBadge: TextView
     private lateinit var voiceBadge: TextView
     private lateinit var notifBadge: TextView
-    private lateinit var orbView: OrbView
+    private lateinit var avatarImage: ImageView
+    private lateinit var avatarRing: FrameLayout
+    private lateinit var avatarGlow: View
     private lateinit var micDockButton: FrameLayout
     private lateinit var micDockIcon: ImageView
 
@@ -53,9 +54,17 @@ class MainActivity : AppCompatActivity() {
     private val panelColor = Color.parseColor("#101522")
     private val panelStroke = Color.parseColor("#1E2A3D")
     private val accent = Color.parseColor("#00E5FF")
-    private val accentSoft = Color.parseColor("#1A00E5FF")
+    private val accentPink = Color.parseColor("#FF4FD8")
     private val textMain = Color.parseColor("#EAF6FF")
     private val textMuted = Color.parseColor("#8A96A8")
+
+    private var idleAnimator: AnimatorSet? = null
+    private var listeningAnimator: AnimatorSet? = null
+    private var speakingAnimator: AnimatorSet? = null
+    private var ringPulseAnimator: ValueAnimator? = null
+    private var currentMode = Mode.IDLE
+
+    private enum class Mode { IDLE, LISTENING, SPEAKING }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -74,11 +83,36 @@ class MainActivity : AppCompatActivity() {
 
     private val commandResultReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != UltronVoiceService.ACTION_COMMAND_RESULT) return
-            val cmd = intent.getStringExtra(UltronVoiceService.EXTRA_COMMAND).orEmpty()
-            val result = intent.getStringExtra(UltronVoiceService.EXTRA_RESULT).orEmpty()
-            if (cmd.isNotBlank()) addUserMessage(cmd, fromVoice = true)
-            if (result.isNotBlank()) addUltronMessage(result)
+            val i = intent ?: return
+            when (i.action) {
+                UltronVoiceService.ACTION_COMMAND_RESULT -> {
+                    val cmd = i.getStringExtra(UltronVoiceService.EXTRA_COMMAND).orEmpty()
+                    val result = i.getStringExtra(UltronVoiceService.EXTRA_RESULT).orEmpty()
+                    val spokenByService = i.getBooleanExtra(UltronVoiceService.EXTRA_SPOKEN, false)
+                    if (cmd.isNotBlank()) addUserMessage(cmd, fromVoice = true)
+                    if (result.isNotBlank()) {
+                        addAssistantMessage(result)
+                        // Service already speaks voice-loop replies; avoid double TTS.
+                        if (!spokenByService) speakReply(result) else setAvatarMode(Mode.SPEAKING)
+                    }
+                    if (!UltronVoiceService.isRunning && !UltronTts.isSpeaking()) setAvatarMode(Mode.IDLE)
+                }
+                UltronVoiceService.ACTION_STATE -> {
+                    val listening = i.getBooleanExtra(UltronVoiceService.EXTRA_LISTENING, false)
+                    val status = i.getStringExtra(UltronVoiceService.EXTRA_STATUS).orEmpty()
+                    val heard = i.getStringExtra(UltronVoiceService.EXTRA_HEARD).orEmpty()
+                    if (status.isNotBlank()) statusSubtitle.text = status
+                    if (heard.isNotBlank() && status.contains("Hearing", true)) {
+                        statusSubtitle.text = "Hearing: ${heard.take(42)}"
+                    }
+                    when {
+                        status.contains("Speaking", true) || UltronTts.isSpeaking() -> setAvatarMode(Mode.SPEAKING)
+                        listening -> setAvatarMode(Mode.LISTENING)
+                        else -> if (!UltronTts.isSpeaking()) setAvatarMode(Mode.IDLE)
+                    }
+                    updateBadgesOnly()
+                }
+            }
         }
     }
 
@@ -104,17 +138,20 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         ))
         root.addView(buildBottomDock())
-
         setContentView(root)
 
         addSystemMessage("Systems online. 12 modules wired through CommandRouter.")
-        addUltronMessage("Ready. Try: \"help\", \"open youtube\", \"torch on\", \"brightness 40\".")
+        addAssistantMessage("Hey! Main Ultron hoon, tumhara friendly AI companion. Bolo, kya karna hai? 💙")
         updateStatusUi()
+        setAvatarMode(Mode.IDLE)
     }
 
     override fun onStart() {
         super.onStart()
-        val filter = IntentFilter(UltronVoiceService.ACTION_COMMAND_RESULT)
+        val filter = IntentFilter().apply {
+            addAction(UltronVoiceService.ACTION_COMMAND_RESULT)
+            addAction(UltronVoiceService.ACTION_STATE)
+        }
         ContextCompat.registerReceiver(this, commandResultReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         updateStatusUi()
     }
@@ -127,6 +164,11 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         try { unregisterReceiver(commandResultReceiver) } catch (_: Exception) {}
+    }
+
+    override fun onDestroy() {
+        stopAllAnimations()
+        super.onDestroy()
     }
 
     private fun buildHeader(): View {
@@ -152,32 +194,21 @@ class MainActivity : AppCompatActivity() {
             setShadowLayer(dp(14).toFloat(), 0f, 0f, Color.parseColor("#8000E5FF"))
         }
         val sub = TextView(this).apply {
-            text = "V2  //  PERSONAL AI ASSISTANT"
+            text = "V2  //  PERSONAL AI COMPANION"
             textSize = 10f
             setTextColor(Color.parseColor("#6F8A9A"))
             letterSpacing = 0.2f
         }
-        titleCol.addView(title)
-        titleCol.addView(sub)
+        titleCol.addView(title); titleCol.addView(sub)
 
-        val badges = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        micBadge = makeBadge("MIC")
-        voiceBadge = makeBadge("VOICE")
-        notifBadge = makeBadge("NL")
+        val badges = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        micBadge = makeBadge("MIC"); voiceBadge = makeBadge("VOICE"); notifBadge = makeBadge("NL")
         micBadge.setOnClickListener { onMicBadgeTap() }
         voiceBadge.setOnClickListener { toggleListening() }
         notifBadge.setOnClickListener { openNotificationAccessSettings() }
-        badges.addView(micBadge)
-        badges.addView(spaceW(6))
-        badges.addView(voiceBadge)
-        badges.addView(spaceW(6))
-        badges.addView(notifBadge)
+        badges.addView(micBadge); badges.addView(spaceW(6)); badges.addView(voiceBadge); badges.addView(spaceW(6)); badges.addView(notifBadge)
 
-        row.addView(titleCol)
-        row.addView(badges)
+        row.addView(titleCol); row.addView(badges)
         return row
     }
 
@@ -186,45 +217,53 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(4)
-                bottomMargin = dp(8)
-            }
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4); bottomMargin = dp(8) }
         }
 
-        orbView = OrbView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(190), dp(190)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-            }
+        val avatarSize = dp(190)
+        avatarRing = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(avatarSize + dp(20), avatarSize + dp(20)).apply { gravity = Gravity.CENTER_HORIZONTAL }
+            clipChildren = false
+            clipToPadding = false
             setOnClickListener { toggleListening() }
         }
 
+        avatarGlow = View(this).apply {
+            layoutParams = FrameLayout.LayoutParams(avatarSize + dp(20), avatarSize + dp(20), Gravity.CENTER)
+            background = ringDrawable(accent, 4)
+            alpha = 0.45f
+        }
+        avatarRing.addView(avatarGlow)
+
+        val avatarCard = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(avatarSize, avatarSize, Gravity.CENTER)
+            background = rounded(Color.parseColor("#0B121C"), (avatarSize / 2f), Color.parseColor("#1F6A86"), dp(2))
+            clipToOutline = true
+            elevation = dp(8).toFloat()
+        }
+        avatarImage = ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setImageResource(R.drawable.assistant_avatar)
+            contentDescription = "Ultron avatar"
+        }
+        avatarCard.addView(avatarImage)
+        avatarRing.addView(avatarCard)
+
         val statusLabel = TextView(this).apply {
-            text = "STATUS"
-            textSize = 10f
-            setTextColor(Color.parseColor("#5D7085"))
-            letterSpacing = 0.25f
-            gravity = Gravity.CENTER
+            text = "STATUS"; textSize = 10f; setTextColor(Color.parseColor("#5D7085")); letterSpacing = 0.25f; gravity = Gravity.CENTER
         }
         statusSubtitle = TextView(this).apply {
-            text = "Tap orb to listen"
-            textSize = 14f
-            setTextColor(textMain)
-            gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, 0)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            text = "Tap avatar to listen"; textSize = 14f; setTextColor(textMain); gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, 0); typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
         val hint = TextView(this).apply {
-            text = "Voice + text commands wired to Ultron core"
-            textSize = 11f
-            setTextColor(textMuted)
-            gravity = Gravity.CENTER
+            text = "Friendly voice companion • Silent mode (no mic popup)"; textSize = 11f; setTextColor(textMuted); gravity = Gravity.CENTER
             setPadding(0, dp(2), 0, 0)
         }
 
-        hero.addView(orbView)
+        hero.addView(avatarRing)
         hero.addView(statusLabel)
         hero.addView(statusSubtitle)
         hero.addView(hint)
@@ -234,48 +273,29 @@ class MainActivity : AppCompatActivity() {
     private fun buildChatArea(): View {
         val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0
-            )
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0)
         }
-
         val labelRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(4), dp(4), dp(4), dp(8))
         }
         val label = TextView(this).apply {
-            text = "ACTIVITY LOG"
-            textSize = 11f
-            setTextColor(Color.parseColor("#7F93A8"))
-            letterSpacing = 0.18f
+            text = "CONVERSATION"; textSize = 11f; setTextColor(Color.parseColor("#7F93A8")); letterSpacing = 0.18f
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val clear = TextView(this).apply {
-            text = "CLEAR"
-            textSize = 10f
-            setTextColor(accent)
-            letterSpacing = 0.1f
+            text = "CLEAR"; textSize = 10f; setTextColor(accent); letterSpacing = 0.1f
             setPadding(dp(8), dp(4), dp(8), dp(4))
             background = rounded(panelColor, dp(10).toFloat(), panelStroke, 1)
-            setOnClickListener {
-                chatContainer.removeAllViews()
-                addSystemMessage("Log cleared.")
-            }
+            setOnClickListener { chatContainer.removeAllViews(); addSystemMessage("Chat cleared.") }
         }
-        labelRow.addView(label)
-        labelRow.addView(clear)
+        labelRow.addView(label); labelRow.addView(clear)
         wrap.addView(labelRow)
 
-        chatContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(2), dp(4), dp(2), dp(8))
-        }
+        chatContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(2), dp(4), dp(2), dp(8)) }
         scrollView = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.MATCH_PARENT
-            )
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT)
             isFillViewport = true
             background = rounded(Color.parseColor("#0B101A"), dp(18).toFloat(), panelStroke, 1)
             setPadding(dp(8), dp(8), dp(8), dp(8))
@@ -290,10 +310,7 @@ class MainActivity : AppCompatActivity() {
         val dock = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(10) }
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) }
             setPadding(dp(6), dp(6), dp(6), dp(6))
             background = rounded(Color.parseColor("#0E1420"), dp(28).toFloat(), Color.parseColor("#1D2A3C"), 1)
         }
@@ -309,9 +326,7 @@ class MainActivity : AppCompatActivity() {
             imeOptions = EditorInfo.IME_ACTION_SEND
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) {
-                    runTextCommand(); true
-                } else false
+                if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) { runTextCommand(); true } else false
             }
         }
 
@@ -321,14 +336,8 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { runTextCommand() }
         }
         sendBtn.addView(TextView(this).apply {
-            text = "➤"
-            textSize = 18f
-            setTextColor(accent)
-            gravity = Gravity.CENTER
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
+            text = "➤"; textSize = 18f; setTextColor(accent); gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
         })
 
         micDockButton = FrameLayout(this).apply {
@@ -343,9 +352,7 @@ class MainActivity : AppCompatActivity() {
         }
         micDockButton.addView(micDockIcon)
 
-        dock.addView(inputBox)
-        dock.addView(sendBtn)
-        dock.addView(micDockButton)
+        dock.addView(inputBox); dock.addView(sendBtn); dock.addView(micDockButton)
         return dock
     }
 
@@ -353,21 +360,36 @@ class MainActivity : AppCompatActivity() {
         val cmd = inputBox.text.toString().trim()
         if (cmd.isEmpty()) return
         addUserMessage(cmd, fromVoice = false)
-        val response = try {
-            router.processCommand(cmd)
-        } catch (e: Exception) {
-            "Error: ${e.message}"
-        }
-        addUltronMessage(response)
         inputBox.text.clear()
+        // Smart hybrid: action first, else friendly AI chat
+        router.handleUserMessage(cmd) { result ->
+            runOnUiThread {
+                addAssistantMessage(result.text)
+                if (result.speak) speakReply(result.text)
+            }
+        }
+    }
+
+    private fun speakReply(text: String) {
+        if (text.isBlank()) return
+        setAvatarMode(Mode.SPEAKING)
+        statusSubtitle.text = "Speaking..."
+        UltronTts.speak(this, text) {
+            runOnUiThread {
+                if (UltronVoiceService.isRunning) {
+                    setAvatarMode(Mode.LISTENING)
+                    statusSubtitle.text = "Listening..."
+                } else {
+                    setAvatarMode(Mode.IDLE)
+                    statusSubtitle.text = "Tap avatar to listen"
+                }
+                updateBadgesOnly()
+            }
+        }
     }
 
     private fun toggleListening() {
-        if (UltronVoiceService.isRunning) {
-            stopVoiceService()
-        } else {
-            ensureVoicePermissionsAndStart()
-        }
+        if (UltronVoiceService.isRunning) stopVoiceService() else ensureVoicePermissionsAndStart()
     }
 
     private fun ensureVoicePermissionsAndStart() {
@@ -380,75 +402,76 @@ class MainActivity : AppCompatActivity() {
         ) {
             missing.add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        if (missing.isNotEmpty()) {
-            permissionLauncher.launch(missing.toTypedArray())
-            return
-        }
+        if (missing.isNotEmpty()) { permissionLauncher.launch(missing.toTypedArray()); return }
         startVoiceService()
     }
 
     private fun onMicBadgeTap() {
         val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (!micOk) {
-            ensureVoicePermissionsAndStart()
-        } else {
-            try {
-                val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                    data = Uri.parse("package:$packageName")
-                }
-                startActivity(intent)
-            } catch (_: Exception) {
-                Toast.makeText(this, "Mic permission already granted", Toast.LENGTH_SHORT).show()
-            }
+        if (!micOk) { ensureVoicePermissionsAndStart(); return }
+        try {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply { data = Uri.parse("package:$packageName") })
+        } catch (_: Exception) {
+            Toast.makeText(this, "Mic permission already granted", Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun startVoiceService() {
-        val intent = Intent(this, UltronVoiceService::class.java).apply {
-            action = UltronVoiceService.ACTION_START
-        }
+        val intent = Intent(this, UltronVoiceService::class.java).apply { action = UltronVoiceService.ACTION_START }
         ContextCompat.startForegroundService(this, intent)
-        addSystemMessage("Voice service started. Listening...")
+        addSystemMessage("Voice listening started (silent mode).")
         updateStatusUi()
+        setAvatarMode(Mode.LISTENING)
         Toast.makeText(this, "Ultron listening", Toast.LENGTH_SHORT).show()
     }
 
     private fun stopVoiceService() {
-        val intent = Intent(this, UltronVoiceService::class.java).apply {
-            action = UltronVoiceService.ACTION_STOP
-        }
+        val intent = Intent(this, UltronVoiceService::class.java).apply { action = UltronVoiceService.ACTION_STOP }
         startService(intent)
-        addSystemMessage("Voice service stopped.")
+        addSystemMessage("Voice listening stopped.")
         updateStatusUi()
+        setAvatarMode(Mode.IDLE)
     }
 
     private fun openNotificationAccessSettings() {
-        try {
-            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-        } catch (e: Exception) {
-            addSystemMessage("Notification access settings open nahi hua: ${e.message}")
-        }
+        try { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+        catch (e: Exception) { addSystemMessage("Notification access settings open nahi hua: ${e.message}") }
     }
 
     private fun updateStatusUi() {
+        updateBadgesOnly()
+        val mic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val running = UltronVoiceService.isRunning
+        statusSubtitle.text = when {
+            UltronTts.isSpeaking() -> "Speaking..."
+            running -> "Listening... tap avatar or mic to stop"
+            !mic -> "Mic permission needed — tap MIC badge"
+            else -> "Tap avatar to listen"
+        }
+        statusSubtitle.setTextColor(if (running || UltronTts.isSpeaking()) accent else textMain)
+        setAvatarMode(when {
+            UltronTts.isSpeaking() -> Mode.SPEAKING
+            running -> Mode.LISTENING
+            else -> Mode.IDLE
+        })
+        micDockButton.background = rounded(
+            if (running) Color.parseColor("#FF3B5F") else accent,
+            dp(26).toFloat(),
+            if (running) Color.parseColor("#FF8AA0") else Color.parseColor("#7BEFFF"),
+            1
+        )
+        micDockIcon.setColorFilter(if (running) Color.WHITE else Color.parseColor("#041014"))
+    }
+
+    private fun updateBadgesOnly() {
         val mic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         } else true
         val running = UltronVoiceService.isRunning
-
         styleBadge(micBadge, if (mic) "MIC OK" else "MIC NO", mic)
         styleBadge(voiceBadge, if (running) "VOICE ON" else "VOICE OFF", running)
-        styleBadge(notifBadge, "NLA", true, neutral = true)
-
-        statusSubtitle.text = when {
-            running -> "Listening... tap orb or mic to stop"
-            !mic -> "Mic permission needed — tap MIC badge"
-            else -> "Tap orb to listen"
-        }
-        statusSubtitle.setTextColor(if (running) accent else textMain)
-
-        orbView.setListening(running)
+        styleBadge(notifBadge, "NLA", neutral = true, ok = notif)
         micDockButton.background = rounded(
             if (running) Color.parseColor("#FF3B5F") else accent,
             dp(26).toFloat(),
@@ -474,50 +497,34 @@ class MainActivity : AppCompatActivity() {
         view.background = rounded(bg, dp(14).toFloat(), color, 1)
     }
 
-    private fun makeBadge(label: String): TextView {
-        return TextView(this).apply {
-            text = label
-            textSize = 9f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            letterSpacing = 0.08f
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            gravity = Gravity.CENTER
-            background = rounded(Color.parseColor("#141B2A"), dp(14).toFloat(), Color.parseColor("#334155"), 1)
-            setTextColor(textMuted)
-        }
+    private fun makeBadge(label: String): TextView = TextView(this).apply {
+        text = label; textSize = 9f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        letterSpacing = 0.08f
+        setPadding(dp(10), dp(6), dp(10), dp(6))
+        gravity = Gravity.CENTER
+        background = rounded(Color.parseColor("#141B2A"), dp(14).toFloat(), Color.parseColor("#334155"), 1)
+        setTextColor(textMuted)
     }
 
-    private fun addUserMessage(text: String, fromVoice: Boolean) {
-        val prefix = if (fromVoice) "🎙 " else ""
-        addBubble(prefix + text, isUser = true)
-    }
-
-    private fun addUltronMessage(text: String) {
-        addBubble(text, isUser = false)
-    }
-
+    private fun addUserMessage(text: String, fromVoice: Boolean) { addBubble((if (fromVoice) "🎙 " else "") + text, isUser = true) }
+    private fun addAssistantMessage(text: String) { addBubble(text, isUser = false) }
     private fun addSystemMessage(text: String) {
         val tv = TextView(this).apply {
-            this.text = text
-            textSize = 11f
-            setTextColor(Color.parseColor("#7F93A8"))
-            gravity = Gravity.CENTER
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            this.text = text; textSize = 11f; setTextColor(Color.parseColor("#7F93A8"))
+            gravity = Gravity.CENTER; setPadding(dp(10), dp(8), dp(10), dp(8))
         }
-        chatContainer.addView(tv)
-        scrollToBottom()
+        chatContainer.addView(tv); scrollToBottom()
     }
 
     private fun addBubble(text: String, isUser: Boolean) {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = if (isUser) Gravity.END else Gravity.START
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(6); bottomMargin = dp(2) }
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(6); bottomMargin = dp(2)
+            }
         }
-
         val bubble = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = rounded(
@@ -527,168 +534,141 @@ class MainActivity : AppCompatActivity() {
                 1
             )
             setPadding(dp(14), dp(10), dp(14), dp(10))
-            layoutParams = LinearLayout.LayoutParams(
-                (resources.displayMetrics.widthPixels * 0.78f).toInt(),
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+            layoutParams = LinearLayout.LayoutParams((resources.displayMetrics.widthPixels * 0.78f).toInt(), LinearLayout.LayoutParams.WRAP_CONTENT)
         }
-
         val who = TextView(this).apply {
             this.text = if (isUser) "YOU" else "ULTRON"
-            textSize = 9f
-            letterSpacing = 0.14f
+            textSize = 9f; letterSpacing = 0.14f
             setTextColor(if (isUser) Color.parseColor("#8BD7F2") else accent)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
         val body = TextView(this).apply {
-            this.text = text
-            textSize = 14f
+            this.text = text; textSize = 14f
             setTextColor(if (isUser) Color.parseColor("#E9F7FF") else Color.parseColor("#DCE8F5"))
-            setLineSpacing(dp(2).toFloat(), 1f)
-            setPadding(0, dp(4), 0, 0)
+            setLineSpacing(dp(2).toFloat(), 1f); setPadding(0, dp(4), 0, 0)
         }
-        bubble.addView(who)
-        bubble.addView(body)
-        row.addView(bubble)
-        chatContainer.addView(row)
-        scrollToBottom()
+        bubble.addView(who); bubble.addView(body); row.addView(bubble)
+        chatContainer.addView(row); scrollToBottom()
     }
 
-    private fun scrollToBottom() {
-        scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
+    private fun scrollToBottom() { scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) } }
+
+    // ---- Avatar animations ----
+    private fun setAvatarMode(mode: Mode) {
+        if (::avatarImage.isInitialized.not()) return
+        if (currentMode == mode && mode != Mode.SPEAKING) {
+            // allow speaking retrigger for rhythm; otherwise skip
+            if (mode != Mode.SPEAKING) return
+        }
+        currentMode = mode
+        stopAllAnimations()
+        when (mode) {
+            Mode.IDLE -> startIdleAnimation()
+            Mode.LISTENING -> startListeningAnimation()
+            Mode.SPEAKING -> startSpeakingAnimation()
+        }
     }
 
-    private fun rounded(color: Int, radius: Float, strokeColor: Int? = null, strokeDp: Int = 0): GradientDrawable {
+    private fun startIdleAnimation() {
+        avatarGlow.background = ringDrawable(accent, 3)
+        avatarGlow.alpha = 0.35f
+        val scaleX = ObjectAnimator.ofFloat(avatarImage, View.SCALE_X, 1.0f, 1.03f).apply {
+            duration = 1800; repeatMode = ValueAnimator.REVERSE; repeatCount = ValueAnimator.INFINITE; interpolator = AccelerateDecelerateInterpolator()
+        }
+        val scaleY = ObjectAnimator.ofFloat(avatarImage, View.SCALE_Y, 1.0f, 1.03f).apply {
+            duration = 1800; repeatMode = ValueAnimator.REVERSE; repeatCount = ValueAnimator.INFINITE; interpolator = AccelerateDecelerateInterpolator()
+        }
+        val floatY = ObjectAnimator.ofFloat(avatarRing, View.TRANSLATION_Y, 0f, -dp(6).toFloat(), 0f, dp(4).toFloat(), 0f).apply {
+            duration = 3200; repeatCount = ValueAnimator.INFINITE; interpolator = LinearInterpolator()
+        }
+        val glow = ObjectAnimator.ofFloat(avatarGlow, View.ALPHA, 0.25f, 0.45f).apply {
+            duration = 1800; repeatMode = ValueAnimator.REVERSE; repeatCount = ValueAnimator.INFINITE; interpolator = AccelerateDecelerateInterpolator()
+        }
+        idleAnimator = AnimatorSet().apply { playTogether(scaleX, scaleY, floatY, glow); start() }
+    }
+
+    private fun startListeningAnimation() {
+        avatarRing.translationY = 0f
+        avatarGlow.background = ringDrawable(accent, 4)
+        val sx = ObjectAnimator.ofFloat(avatarImage, View.SCALE_X, 1.0f, 1.05f).apply {
+            duration = 700; repeatMode = ValueAnimator.REVERSE; repeatCount = ValueAnimator.INFINITE; interpolator = AccelerateDecelerateInterpolator()
+        }
+        val sy = ObjectAnimator.ofFloat(avatarImage, View.SCALE_Y, 1.0f, 1.05f).apply {
+            duration = 700; repeatMode = ValueAnimator.REVERSE; repeatCount = ValueAnimator.INFINITE; interpolator = AccelerateDecelerateInterpolator()
+        }
+        val glowAlpha = ObjectAnimator.ofFloat(avatarGlow, View.ALPHA, 0.35f, 0.9f).apply {
+            duration = 700; repeatMode = ValueAnimator.REVERSE; repeatCount = ValueAnimator.INFINITE; interpolator = AccelerateDecelerateInterpolator()
+        }
+        ringPulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 900; repeatMode = ValueAnimator.REVERSE; repeatCount = ValueAnimator.INFINITE; interpolator = LinearInterpolator()
+            addUpdateListener {
+                val t = it.animatedValue as Float
+                val c = blendColors(accent, accentPink, t)
+                avatarGlow.background = ringDrawable(c, 4 + (t * 2).toInt())
+            }
+            start()
+        }
+        listeningAnimator = AnimatorSet().apply { playTogether(sx, sy, glowAlpha); start() }
+    }
+
+    private fun startSpeakingAnimation() {
+        avatarRing.translationY = 0f
+        avatarGlow.background = ringDrawable(accentPink, 4)
+        val sx = ObjectAnimator.ofFloat(avatarImage, View.SCALE_X, 1.0f, 1.06f, 0.99f, 1.04f, 1.0f).apply {
+            duration = 520; repeatCount = ValueAnimator.INFINITE; interpolator = LinearInterpolator()
+        }
+        val sy = ObjectAnimator.ofFloat(avatarImage, View.SCALE_Y, 1.0f, 1.06f, 0.99f, 1.04f, 1.0f).apply {
+            duration = 520; repeatCount = ValueAnimator.INFINITE; interpolator = LinearInterpolator()
+        }
+        val glow = ObjectAnimator.ofFloat(avatarGlow, View.ALPHA, 0.35f, 0.85f, 0.4f, 0.75f, 0.35f).apply {
+            duration = 520; repeatCount = ValueAnimator.INFINITE; interpolator = LinearInterpolator()
+        }
+        ringPulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 520; repeatCount = ValueAnimator.INFINITE; interpolator = LinearInterpolator()
+            addUpdateListener {
+                val t = (it.animatedValue as Float)
+                val c = blendColors(accentPink, accent, t)
+                avatarGlow.background = ringDrawable(c, 4)
+            }
+            start()
+        }
+        speakingAnimator = AnimatorSet().apply { playTogether(sx, sy, glow); start() }
+    }
+
+    private fun stopAllAnimations() {
+        idleAnimator?.cancel(); idleAnimator = null
+        listeningAnimator?.cancel(); listeningAnimator = null
+        speakingAnimator?.cancel(); speakingAnimator = null
+        ringPulseAnimator?.cancel(); ringPulseAnimator = null
+        if (::avatarImage.isInitialized) { avatarImage.scaleX = 1f; avatarImage.scaleY = 1f }
+        if (::avatarRing.isInitialized) { avatarRing.translationY = 0f }
+        if (::avatarGlow.isInitialized) { avatarGlow.alpha = 0.35f }
+    }
+
+    private fun ringDrawable(color: Int, strokeDp: Int): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.TRANSPARENT)
+            setStroke(dp(strokeDp), color)
+        }
+    }
+
+    private fun blendColors(c1: Int, c2: Int, ratio: Float): Int {
+        val r = (Color.red(c1) * (1 - ratio) + Color.red(c2) * ratio).toInt()
+        val g = (Color.green(c1) * (1 - ratio) + Color.green(c2) * ratio).toInt()
+        val b = (Color.blue(c1) * (1 - ratio) + Color.blue(c2) * ratio).toInt()
+        return Color.rgb(r, g, b)
+    }
+
+    private fun rounded(color: Int, radius: Float, strokeColor: Int? = null, strokeWidthPx: Int = 0): GradientDrawable {
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = radius
             setColor(color)
-            if (strokeColor != null && strokeDp > 0) setStroke(dp(strokeDp), strokeColor)
+            if (strokeColor != null && strokeWidthPx > 0) setStroke(strokeWidthPx, strokeColor)
         }
     }
 
-    private fun spaceW(widthDp: Int): View = Space(this).apply {
-        layoutParams = LinearLayout.LayoutParams(dp(widthDp), 1)
-    }
-
+    private fun spaceW(widthDp: Int): View = Space(this).apply { layoutParams = LinearLayout.LayoutParams(dp(widthDp), 1) }
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-
-    // Custom animated sci-fi orb
-    private class OrbView(context: Context) : View(context) {
-        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = Color.parseColor("#CFFFFF") }
-        private val cyan = Color.parseColor("#00E5FF")
-        private val cyanDim = Color.parseColor("#2A6F86")
-        private val coreDark = Color.parseColor("#07131A")
-
-        private var phase = 0f
-        private var listening = false
-        private val animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 2200
-            repeatCount = ValueAnimator.INFINITE
-            interpolator = LinearInterpolator()
-            addUpdateListener {
-                phase = it.animatedValue as Float
-                invalidate()
-            }
-        }
-
-        init {
-            setLayerType(LAYER_TYPE_SOFTWARE, null)
-            animator.start()
-        }
-
-        fun setListening(active: Boolean) {
-            if (listening == active) return
-            listening = active
-            animator.cancel()
-            animator.duration = if (active) 1100 else 2200
-            animator.start()
-            invalidate()
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val cx = width / 2f
-            val cy = height / 2f
-            val base = min(width, height) / 2f
-            val pulse = (kotlin.math.sin(phase * Math.PI * 2).toFloat() + 1f) / 2f // 0..1
-            val amp = if (listening) 0.08f else 0.035f
-            val breathe = 1f + (pulse - 0.5f) * 2f * amp
-
-            // Outer glow
-            val glowR = base * 0.92f * breathe
-            glowPaint.shader = android.graphics.RadialGradient(
-                cx, cy, glowR,
-                intArrayOf(
-                    Color.argb(if (listening) 110 else 70, 0, 229, 255),
-                    Color.argb(if (listening) 50 else 25, 0, 229, 255),
-                    Color.TRANSPARENT
-                ),
-                floatArrayOf(0.2f, 0.65f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(cx, cy, glowR, glowPaint)
-
-            // Rings
-            val rings = listOf(0.78f, 0.62f, 0.46f)
-            rings.forEachIndexed { i, r ->
-                val rr = base * r * (1f + (pulse - 0.5f) * 2f * (amp * (0.4f + i * 0.2f)))
-                ringPaint.color = cyan
-                ringPaint.alpha = if (listening) (120 - i * 20) else (70 - i * 12)
-                ringPaint.strokeWidth = base * if (i == 0) 0.018f else 0.012f
-                canvas.drawCircle(cx, cy, rr, ringPaint)
-            }
-
-            // Rotating arc segments
-            ringPaint.strokeCap = Paint.Cap.ROUND
-            ringPaint.strokeWidth = base * 0.03f
-            ringPaint.color = if (listening) cyan else cyanDim
-            ringPaint.alpha = if (listening) 220 else 120
-            val arcR = base * 0.70f * breathe
-            val rot = phase * 360f
-            val rect = android.graphics.RectF(cx - arcR, cy - arcR, cx + arcR, cy + arcR)
-            canvas.drawArc(rect, rot, 60f, false, ringPaint)
-            canvas.drawArc(rect, rot + 140f, 40f, false, ringPaint)
-            canvas.drawArc(rect, rot + 240f, 70f, false, ringPaint)
-
-            // Core
-            val coreR = base * 0.34f * (1f + (pulse - 0.5f) * 2f * (amp * 0.7f))
-            corePaint.shader = android.graphics.RadialGradient(
-                cx - coreR * 0.2f, cy - coreR * 0.25f, coreR * 1.4f,
-                intArrayOf(Color.parseColor("#0E3A4A"), coreDark, Color.parseColor("#02070B")),
-                floatArrayOf(0f, 0.6f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(cx, cy, coreR, corePaint)
-
-            ringPaint.style = Paint.Style.STROKE
-            ringPaint.strokeWidth = base * 0.012f
-            ringPaint.color = cyan
-            ringPaint.alpha = if (listening) 180 else 100
-            canvas.drawCircle(cx, cy, coreR, ringPaint)
-
-            // Inner pulse dot
-            dotPaint.alpha = if (listening) (140 + (pulse * 100).toInt()) else (80 + (pulse * 60).toInt())
-            canvas.drawCircle(cx, cy, base * 0.045f * (1f + pulse * 0.4f), dotPaint)
-
-            // small orbit dots
-            val orbitR = base * 0.54f
-            for (i in 0 until 3) {
-                val a = Math.toRadians((rot * (if (i % 2 == 0) 1 else -1) + i * 120).toDouble())
-                val dx = cx + kotlin.math.cos(a).toFloat() * orbitR
-                val dy = cy + kotlin.math.sin(a).toFloat() * orbitR
-                dotPaint.alpha = if (listening) 210 else 120
-                canvas.drawCircle(dx, dy, base * 0.012f, dotPaint)
-            }
-            ringPaint.style = Paint.Style.STROKE
-        }
-
-        override fun onDetachedFromWindow() {
-            animator.cancel()
-            super.onDetachedFromWindow()
-        }
-    }
 }

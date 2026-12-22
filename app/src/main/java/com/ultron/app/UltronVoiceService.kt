@@ -21,6 +21,7 @@ import okhttp3.RequestBody.Companion.asRequestBody
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -51,11 +52,13 @@ class UltronVoiceService : Service() {
         const val ACTION_UNMUTE = "com.ultron.app.action.UNMUTE"
         const val ACTION_END = "com.ultron.app.action.END"
         const val ACTION_STATE = "com.ultron.app.action.STATE"
+        const val ACTION_HEARD = "com.ultron.app.action.HEARD"
 
         const val EXTRA_LISTENING = "extra_listening"
         const val EXTRA_MUTED = "extra_muted"
         const val EXTRA_STATUS = "extra_status"
         const val EXTRA_HEARD = "extra_heard"
+        const val EXTRA_TEXT = "extra_text"
 
         @Volatile var isRunning: Boolean = false
         @Volatile var isMuted: Boolean = false
@@ -65,10 +68,12 @@ class UltronVoiceService : Service() {
     private val sampleRate = 16000
     private val channelConfig = AudioFormat.CHANNEL_IN_MONO
     private val audioFormat = AudioFormat.ENCODING_PCM_16BIT
-    private val silenceMs = 1200L
-    private val minSpeechMs = 350L
-    private val maxUtteranceMs = 15000L
-    private val vadThreshold = 1400 // RMS threshold; tune if needed
+    private val silenceMs = 1100L
+    private val minSpeechMs = 200L
+    private val maxUtteranceMs = 6000L // safe cap: always flush audio even in continuous noise
+    private val maxIdleBeforeForcedCaptureMs = 4500L // if VAD never triggers, still send audio to Whisper
+    private val vadThreshold = 220 // lowered RMS threshold for low-gain phone mics
+    private val minPcmBytes = 1600 // >= 50ms of 16kHz 16-bit mono PCM
 
     private var audioThread: Thread? = null
     private var recorder: AudioRecord? = null
@@ -143,9 +148,10 @@ class UltronVoiceService : Service() {
 
         val key = Prefs.getGroqApiKey(applicationContext)
         if (key.isBlank()) {
-            val msg = "Groq API key missing. Prefs me Groq API key set karo (Whisper STT ke liye)."
+            val msg = "Groq API key missing (Whisper STT). Upar ⚙ KEY me gsk_ key paste karo."
             Log.w(TAG, msg)
             updateNotification("Groq API key missing")
+            broadcastHeard(msg)
             broadcastState(listening = false, status = msg, heard = "")
             // Keep service alive but don't start recorder; user can set key then restart.
             isRunning = true
@@ -220,17 +226,39 @@ class UltronVoiceService : Service() {
         val shorts = ShortArray(bufferSize / 2)
         val speechBuffer = ByteArrayOutputStream()
         var speaking = false
+        var forcedCapture = false
         var speechStartMs = 0L
         var lastVoiceMs = 0L
+        var idleSinceMs = System.currentTimeMillis()
 
         try {
             localRecorder.startRecording()
-            Log.i(TAG, "AudioRecord started (silent, no SpeechRecognizer)")
+            Log.i(TAG, "AudioRecord started (silent, no SpeechRecognizer), vadThreshold=$vadThreshold")
             broadcastState(listening = true, status = "Listening...", heard = "")
 
             while (shouldListen.get() && !isManuallyStopped && !isMuted) {
+                // Don't let TTS output feed back into the mic and trigger a new command.
+                if (UltronTts.isSpeaking()) {
+                    if (speaking || speechBuffer.size() > 0) {
+                        speechBuffer.reset()
+                        speaking = false
+                        forcedCapture = false
+                    }
+                    idleSinceMs = System.currentTimeMillis()
+                    Thread.sleep(40)
+                    continue
+                }
+
                 val read = localRecorder.read(shorts, 0, shorts.size)
-                if (read <= 0) continue
+                if (read < 0) {
+                    Log.e(TAG, "AudioRecord.read error: $read")
+                    broadcastHeard("Mic read error ($read)")
+                    break
+                }
+                if (read == 0) {
+                    Thread.sleep(10)
+                    continue
+                }
 
                 val level = rms(shorts, read)
                 val now = System.currentTimeMillis()
@@ -238,20 +266,30 @@ class UltronVoiceService : Service() {
                 if (!speaking) {
                     if (level >= vadThreshold) {
                         speaking = true
+                        forcedCapture = false
                         speechStartMs = now
                         lastVoiceMs = now
                         speechBuffer.reset()
                         appendPcm16Le(speechBuffer, shorts, read)
+                        Log.d(TAG, "VAD speech start rms=$level")
+                        broadcastState(listening = true, status = "Hearing...", heard = "")
+                    } else if (now - idleSinceMs >= maxIdleBeforeForcedCaptureMs) {
+                        // Low mic gain or constant noise: force a timed capture so audio still reaches Whisper.
+                        speaking = true
+                        forcedCapture = true
+                        speechStartMs = now
+                        lastVoiceMs = now
+                        speechBuffer.reset()
+                        appendPcm16Le(speechBuffer, shorts, read)
+                        Log.i(TAG, "Forced capture after ${now - idleSinceMs}ms idle (rms=$level)")
                         broadcastState(listening = true, status = "Hearing...", heard = "")
                     }
                 } else {
                     appendPcm16Le(speechBuffer, shorts, read)
-                    if (level >= vadThreshold) {
-                        lastVoiceMs = now
-                    }
+                    if (level >= vadThreshold) lastVoiceMs = now
                     val silenceElapsed = now - lastVoiceMs
                     val speechElapsed = now - speechStartMs
-                    val reachedSilence = silenceElapsed >= silenceMs
+                    val reachedSilence = !forcedCapture && silenceElapsed >= silenceMs
                     val reachedMax = speechElapsed >= maxUtteranceMs
 
                     if (reachedSilence || reachedMax) {
@@ -259,10 +297,13 @@ class UltronVoiceService : Service() {
                         val pcm = speechBuffer.toByteArray()
                         speechBuffer.reset()
                         speaking = false
-
-                        if (utteranceMs >= minSpeechMs && pcm.size > 3200) {
+                        forcedCapture = false
+                        idleSinceMs = now
+                        Log.i(TAG, "Utterance ready: ${utteranceMs}ms, ${pcm.size} bytes, silence=$reachedSilence max=$reachedMax")
+                        if (utteranceMs >= minSpeechMs && pcm.size >= minPcmBytes) {
                             handleUtterance(pcm)
                         } else {
+                            Log.d(TAG, "Utterance too short; keep listening")
                             broadcastState(listening = shouldListen.get(), status = "Listening...", heard = "")
                         }
                     }
@@ -283,10 +324,18 @@ class UltronVoiceService : Service() {
         if (isManuallyStopped || isMuted) return
         val key = Prefs.getGroqApiKey(applicationContext)
         if (key.isBlank()) {
-            val msg = "Groq API key missing. Prefs me Groq API key set karo (Whisper STT ke liye)."
+            val msg = "Groq API key missing (Whisper STT). Upar ⚙ KEY me gsk_ key paste karo."
             Log.w(TAG, msg)
             updateNotification("Groq API key missing")
+            broadcastHeard(msg)
             broadcastState(listening = false, status = msg, heard = "")
+            return
+        }
+        if (pcm.isEmpty() || pcm.size % 2 != 0 || pcm.size < minPcmBytes) {
+            val msg = "Audio chunk invalid/too short (${pcm.size} bytes); phir se bolo na."
+            Log.w(TAG, msg)
+            broadcastHeard(msg)
+            broadcastState(listening = shouldListen.get(), status = "Listening...", heard = "")
             return
         }
 
@@ -297,20 +346,33 @@ class UltronVoiceService : Service() {
 
             wavFile = File.createTempFile("ultron_", ".wav", cacheDir)
             writeWav(pcm, sampleRate, wavFile)
+            if (!validateWavFile(wavFile, pcm.size)) {
+                val msg = "WAV header invalid; audio discard hua, phir se bolo na."
+                Log.e(TAG, msg)
+                broadcastHeard(msg)
+                broadcastState(listening = shouldListen.get(), status = msg, heard = "")
+                return
+            }
 
             val text = transcribeWithGroq(wavFile, key)
             if (text.isNullOrBlank()) {
-                broadcastState(listening = shouldListen.get(), status = "Listening...", heard = "")
+                val msg = "Whisper: empty transcript (audio silent ya unclear tha)."
+                Log.w(TAG, msg)
+                broadcastHeard(msg)
+                broadcastState(listening = shouldListen.get(), status = msg, heard = "")
                 updateNotification("Sun raha hoon...")
                 return
             }
 
             Log.i(TAG, "Heard: $text")
+            broadcastHeard("Heard: $text")
             handleCommand(text)
         } catch (e: Exception) {
-            Log.e(TAG, "STT/command error: ${e.message}", e)
-            broadcastState(listening = shouldListen.get(), status = "STT error: ${e.message}", heard = "")
-            updateNotification("STT error")
+            val msg = "Whisper error: ${e.message}"
+            Log.e(TAG, msg, e)
+            broadcastHeard(msg)
+            broadcastState(listening = shouldListen.get(), status = msg, heard = "")
+            updateNotification("Whisper error")
         } finally {
             try { wavFile?.delete() } catch (_: Exception) {}
         }
@@ -333,16 +395,17 @@ class UltronVoiceService : Service() {
         http.newCall(req).execute().use { res ->
             val raw = res.body?.string().orEmpty()
             if (!res.isSuccessful) {
-                Log.e(TAG, "Groq STT failed ${res.code}: ${raw.take(300)}")
-                throw RuntimeException("Groq STT ${res.code}")
+                val detail = raw.take(160).replace(Regex("\\s+"), " ").trim()
+                val suffix = if (detail.isNotEmpty()) ": $detail" else ""
+                Log.e(TAG, "Groq STT failed ${res.code}: $detail")
+                throw RuntimeException("Groq Whisper HTTP ${res.code}$suffix")
             }
-            return try {
-                val text = JSONObject(raw).optString("text", "").trim()
-                text.ifBlank { null }
+            val text = try {
+                JSONObject(raw).optString("text", "").trim()
             } catch (e: Exception) {
-                Log.e(TAG, "Groq parse error: ${e.message} raw=${raw.take(200)}")
-                null
+                throw RuntimeException("Groq Whisper parse error: ${e.message}")
             }
+            return text.ifBlank { null }
         }
     }
 
@@ -468,6 +531,35 @@ class UltronVoiceService : Service() {
             putExtra(EXTRA_HEARD, heard)
         }
         sendBroadcast(i)
+    }
+
+    /** Pushes "Heard: ..." or exact STT errors straight into the chat log. */
+    private fun broadcastHeard(text: String) {
+        val i = Intent(ACTION_HEARD).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_TEXT, text)
+        }
+        sendBroadcast(i)
+    }
+
+    /** Verifies RIFF/WAVE header, 16kHz mono 16-bit PCM, and exact data length before upload. */
+    private fun validateWavFile(file: File, expectedPcmBytes: Int): Boolean {
+        if (expectedPcmBytes <= 0 || expectedPcmBytes % 2 != 0) return false
+        if (file.length() != 44L + expectedPcmBytes) return false
+        return try {
+            val h = ByteArray(44)
+            FileInputStream(file).use { it.read(h) }
+            fun tag(off: Int) = String(h, off, 4, Charsets.US_ASCII)
+            fun u16(off: Int) = (h[off].toInt() and 0xff) or ((h[off + 1].toInt() and 0xff) shl 8)
+            fun u32(off: Int) = (h[off].toInt() and 0xff) or ((h[off + 1].toInt() and 0xff) shl 8) or
+                ((h[off + 2].toInt() and 0xff) shl 16) or ((h[off + 3].toInt() and 0xff) shl 24)
+            tag(0) == "RIFF" && tag(8) == "WAVE" && tag(12) == "fmt " && tag(36) == "data" &&
+                u16(20) == 1 && u16(22) == 1 && u32(24) == sampleRate &&
+                u16(34) == 16 && u32(4) == 36 + expectedPcmBytes && u32(40) == expectedPcmBytes
+        } catch (e: Exception) {
+            Log.e(TAG, "WAV validation failed: ${e.message}")
+            false
+        }
     }
 
     private fun createChannel() {

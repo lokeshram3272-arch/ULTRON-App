@@ -85,17 +85,23 @@ class MainActivity : AppCompatActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val i = intent ?: return
             when (i.action) {
+                UltronVoiceService.ACTION_HEARD -> {
+                    val text = i.getStringExtra(UltronVoiceService.EXTRA_TEXT).orEmpty()
+                    if (text.isNotBlank()) runOnUiThread { addSystemMessage(text) }
+                }
                 UltronVoiceService.ACTION_COMMAND_RESULT -> {
                     val cmd = i.getStringExtra(UltronVoiceService.EXTRA_COMMAND).orEmpty()
                     val result = i.getStringExtra(UltronVoiceService.EXTRA_RESULT).orEmpty()
                     val spokenByService = i.getBooleanExtra(UltronVoiceService.EXTRA_SPOKEN, false)
-                    if (cmd.isNotBlank()) addUserMessage(cmd, fromVoice = true)
-                    if (result.isNotBlank()) {
-                        addAssistantMessage(result)
-                        // Service already speaks voice-loop replies; avoid double TTS.
-                        if (!spokenByService) speakReply(result) else setAvatarMode(Mode.SPEAKING)
+                    runOnUiThread {
+                        if (cmd.isNotBlank()) addUserMessage(cmd, fromVoice = true)
+                        if (result.isNotBlank()) {
+                            addAssistantMessage(result)
+                            // Service already speaks voice-loop replies; avoid double TTS.
+                            if (!spokenByService) speakReply(result) else setAvatarMode(Mode.SPEAKING)
+                        }
+                        if (!UltronVoiceService.isRunning && !UltronTts.isSpeaking()) setAvatarMode(Mode.IDLE)
                     }
-                    if (!UltronVoiceService.isRunning && !UltronTts.isSpeaking()) setAvatarMode(Mode.IDLE)
                 }
                 UltronVoiceService.ACTION_STATE -> {
                     val listening = i.getBooleanExtra(UltronVoiceService.EXTRA_LISTENING, false)
@@ -153,6 +159,7 @@ class MainActivity : AppCompatActivity() {
         val filter = IntentFilter().apply {
             addAction(UltronVoiceService.ACTION_COMMAND_RESULT)
             addAction(UltronVoiceService.ACTION_STATE)
+            addAction(UltronVoiceService.ACTION_HEARD)
         }
         ContextCompat.registerReceiver(this, commandResultReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         updateStatusUi()

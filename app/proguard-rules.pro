@@ -1,3 +1,2 @@
-# Keep OkHttp
--dontwarn okhttp3.**
--dontwarn okio.**
+# Ultron keep rules (expand as needed)
+-keep class com.ultron.app.** { *; }

@@ -1,5 +1,3 @@
 <resources>
     <string name="app_name">Ultron</string>
-    <string name="accessibility_service_label">Ultron Android Automation</string>
-    <string name="accessibility_service_description">Ultron uses Accessibility to perform screen actions like Home, Back, scroll, tap and type when you ask. No root required.</string>
 </resources>

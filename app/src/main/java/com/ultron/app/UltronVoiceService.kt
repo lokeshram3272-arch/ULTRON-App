@@ -6,21 +6,29 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Build
-import android.os.Bundle
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.sqrt
 
 /**
- * 9. UltronVoiceService - foreground microphone service.
- * Uses direct SpeechRecognizer (no mic popup), continuous restart loop
- * after onResults/onError, wired directly to CommandRouter.
+ * Foreground mic service using silent AudioRecord + VAD + Groq Whisper STT.
+ * NO SpeechRecognizer, NO RecognizerIntent, NO system mic popup/beep.
  */
 class UltronVoiceService : Service() {
 
@@ -50,12 +58,30 @@ class UltronVoiceService : Service() {
 
         @Volatile var isRunning: Boolean = false
         @Volatile var isMuted: Boolean = false
+        @Volatile var isManuallyStopped: Boolean = false
     }
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var recognizer: SpeechRecognizer? = null
-    private var shouldListen = false
+    private val sampleRate = 16000
+    private val channelConfig = AudioFormat.CHANNEL_IN_MONO
+    private val audioFormat = AudioFormat.ENCODING_PCM_16BIT
+    private val silenceMs = 1200L
+    private val minSpeechMs = 350L
+    private val maxUtteranceMs = 15000L
+    private val vadThreshold = 1400 // RMS threshold; tune if needed
+
+    private var audioThread: Thread? = null
+    private var recorder: AudioRecord? = null
+    private val shouldListen = AtomicBoolean(false)
+
     private lateinit var router: CommandRouter
+
+    private val http: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -66,7 +92,8 @@ class UltronVoiceService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP, ACTION_END -> {
-                stopListening()
+                isManuallyStopped = true
+                stopListeningInternal()
                 broadcastState(listening = false, status = "Stopped", heard = "")
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -80,16 +107,16 @@ class UltronVoiceService : Service() {
                 return START_STICKY
             }
             ACTION_UNMUTE, ACTION_START, ACTION_START_LISTEN -> {
-                startAsForeground(if (isMuted) "Ultron sun raha hai..." else "Ultron sun raha hai...")
-                if (intent?.action == ACTION_UNMUTE) isMuted = false
-                if (intent?.action == ACTION_START || intent?.action == ACTION_START_LISTEN) isMuted = false
+                isManuallyStopped = false
+                isMuted = false
+                startAsForeground("Ultron sun raha hai...")
                 startListening()
                 return START_STICKY
             }
             else -> {
-                // Default: start listening (safe for null action start)
-                startAsForeground("Ultron sun raha hai...")
+                isManuallyStopped = false
                 isMuted = false
+                startAsForeground("Ultron sun raha hai...")
                 startListening()
                 return START_STICKY
             }
@@ -107,104 +134,221 @@ class UltronVoiceService : Service() {
     }
 
     private fun startListening() {
-        shouldListen = true
-        isMuted = false
+        if (shouldListen.get()) {
+            broadcastState(listening = true, status = "Ultron is listening...", heard = "")
+            return
+        }
+        if (isManuallyStopped || isMuted) return
+
+        val key = Prefs.getGroqApiKey(applicationContext)
+        if (key.isBlank()) {
+            val msg = "Groq API key missing. Prefs me Groq API key set karo (Whisper STT ke liye)."
+            Log.w(TAG, msg)
+            updateNotification("Groq API key missing")
+            broadcastState(listening = false, status = msg, heard = "")
+            // Keep service alive but don't start recorder; user can set key then restart.
+            isRunning = true
+            return
+        }
+
+        shouldListen.set(true)
+        isRunning = true
         broadcastState(listening = true, status = "Ultron is listening...", heard = "")
-        mainHandler.post { startRecognizerSafely() }
+        updateNotification("Sun raha hoon... (silent mode)")
+
+        audioThread = Thread({ audioLoop() }, "ultron-audio-loop").apply { start() }
     }
 
     private fun pauseListening() {
-        shouldListen = false
-        mainHandler.removeCallbacksAndMessages(null)
-        destroyRecognizer()
-        // keep service running (foreground) but not listening
-        isRunning = true
+        shouldListen.set(false)
+        releaseRecorder()
+        joinAudioThread()
     }
 
-    private fun startRecognizerSafely() {
-        if (!shouldListen || isMuted) return
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            updateNotification("Speech recognition available nahi hai.")
-            broadcastState(listening = false, status = "Speech recognition unavailable", heard = "")
-            scheduleRestart(2000)
+    private fun stopListeningInternal() {
+        shouldListen.set(false)
+        isMuted = false
+        releaseRecorder()
+        joinAudioThread()
+        isRunning = false
+    }
+
+    private fun joinAudioThread() {
+        try {
+            audioThread?.join(800)
+        } catch (_: Exception) {
+        } finally {
+            audioThread = null
+        }
+    }
+
+    private fun audioLoop() {
+        val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
+        if (minBuf == AudioRecord.ERROR || minBuf == AudioRecord.ERROR_BAD_VALUE) {
+            Log.e(TAG, "Invalid min buffer size: $minBuf")
+            broadcastState(listening = false, status = "AudioRecord init failed", heard = "")
             return
         }
-        try {
-            destroyRecognizer()
-            recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-                setRecognitionListener(listener)
-            }
-            recognizer?.startListening(buildRecognizerIntent())
-            updateNotification("Sun raha hoon... bolo bhai.")
-            broadcastState(listening = true, status = "Ultron is listening...", heard = "")
-            Log.i(TAG, "Recognizer started")
+        val bufferSize = maxOf(minBuf, sampleRate) // >= 1 sec buffer
+        val localRecorder = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                sampleRate,
+                channelConfig,
+                audioFormat,
+                bufferSize
+            )
+        } catch (se: SecurityException) {
+            Log.e(TAG, "Mic permission missing: ${se.message}", se)
+            broadcastState(listening = false, status = "Mic permission missing", heard = "")
+            return
         } catch (e: Exception) {
-            Log.e(TAG, "Start failed: ${e.message}", e)
-            broadcastState(listening = false, status = "Mic start error, retrying...", heard = "")
-            scheduleRestart(1200)
+            Log.e(TAG, "AudioRecord create failed: ${e.message}", e)
+            broadcastState(listening = false, status = "AudioRecord create failed", heard = "")
+            return
         }
-    }
 
-    private fun buildRecognizerIntent(): Intent {
-        return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "en-IN")
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+        if (localRecorder.state != AudioRecord.STATE_INITIALIZED) {
+            Log.e(TAG, "AudioRecord not initialized")
+            localRecorder.release()
+            broadcastState(listening = false, status = "AudioRecord not initialized", heard = "")
+            return
         }
-    }
 
-    private val listener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {
-            Log.i(TAG, "Ready for speech")
+        recorder = localRecorder
+        val shorts = ShortArray(bufferSize / 2)
+        val speechBuffer = ByteArrayOutputStream()
+        var speaking = false
+        var speechStartMs = 0L
+        var lastVoiceMs = 0L
+
+        try {
+            localRecorder.startRecording()
+            Log.i(TAG, "AudioRecord started (silent, no SpeechRecognizer)")
             broadcastState(listening = true, status = "Listening...", heard = "")
-        }
 
-        override fun onBeginningOfSpeech() {}
-        override fun onRmsChanged(rmsdB: Float) {}
-        override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() {}
+            while (shouldListen.get() && !isManuallyStopped && !isMuted) {
+                val read = localRecorder.read(shorts, 0, shorts.size)
+                if (read <= 0) continue
 
-        override fun onError(error: Int) {
-            val name = errorName(error)
-            Log.w(TAG, "Recognizer error: $name ($error)")
-            broadcastState(listening = shouldListen && !isMuted, status = "Retrying ($name)...", heard = "")
-            // Continuous restart loop for all errors (silence, no match, busy, etc.)
-            val delay = when (error) {
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
-                SpeechRecognizer.ERROR_CLIENT -> 1000L
-                SpeechRecognizer.ERROR_NO_MATCH,
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 300L
-                else -> 700L
+                val level = rms(shorts, read)
+                val now = System.currentTimeMillis()
+
+                if (!speaking) {
+                    if (level >= vadThreshold) {
+                        speaking = true
+                        speechStartMs = now
+                        lastVoiceMs = now
+                        speechBuffer.reset()
+                        appendPcm16Le(speechBuffer, shorts, read)
+                        broadcastState(listening = true, status = "Hearing...", heard = "")
+                    }
+                } else {
+                    appendPcm16Le(speechBuffer, shorts, read)
+                    if (level >= vadThreshold) {
+                        lastVoiceMs = now
+                    }
+                    val silenceElapsed = now - lastVoiceMs
+                    val speechElapsed = now - speechStartMs
+                    val reachedSilence = silenceElapsed >= silenceMs
+                    val reachedMax = speechElapsed >= maxUtteranceMs
+
+                    if (reachedSilence || reachedMax) {
+                        val utteranceMs = speechElapsed
+                        val pcm = speechBuffer.toByteArray()
+                        speechBuffer.reset()
+                        speaking = false
+
+                        if (utteranceMs >= minSpeechMs && pcm.size > 3200) {
+                            handleUtterance(pcm)
+                        } else {
+                            broadcastState(listening = shouldListen.get(), status = "Listening...", heard = "")
+                        }
+                    }
+                }
             }
-            scheduleRestart(delay)
+        } catch (e: Exception) {
+            Log.e(TAG, "Audio loop error: ${e.message}", e)
+            broadcastState(listening = false, status = "Audio loop error: ${e.message}", heard = "")
+        } finally {
+            try { localRecorder.stop() } catch (_: Exception) {}
+            try { localRecorder.release() } catch (_: Exception) {}
+            if (recorder === localRecorder) recorder = null
+            Log.i(TAG, "AudioRecord stopped/released")
+        }
+    }
+
+    private fun handleUtterance(pcm: ByteArray) {
+        if (isManuallyStopped || isMuted) return
+        val key = Prefs.getGroqApiKey(applicationContext)
+        if (key.isBlank()) {
+            val msg = "Groq API key missing. Prefs me Groq API key set karo (Whisper STT ke liye)."
+            Log.w(TAG, msg)
+            updateNotification("Groq API key missing")
+            broadcastState(listening = false, status = msg, heard = "")
+            return
         }
 
-        override fun onResults(results: Bundle?) {
-            val text = extractBestResult(results)
-            if (!text.isNullOrBlank()) {
-                handleCommand(text)
+        var wavFile: File? = null
+        try {
+            broadcastState(listening = true, status = "Transcribing...", heard = "")
+            updateNotification("Transcribing...")
+
+            wavFile = File.createTempFile("ultron_", ".wav", cacheDir)
+            writeWav(pcm, sampleRate, wavFile)
+
+            val text = transcribeWithGroq(wavFile, key)
+            if (text.isNullOrBlank()) {
+                broadcastState(listening = shouldListen.get(), status = "Listening...", heard = "")
+                updateNotification("Sun raha hoon...")
+                return
             }
-            // Continuous restart loop after result.
-            scheduleRestart(300)
-        }
 
-        override fun onPartialResults(partialResults: Bundle?) {
-            val partial = extractBestResult(partialResults)
-            if (!partial.isNullOrBlank()) {
-                updateNotification("Suna: $partial")
-                broadcastState(listening = true, status = "Hearing...", heard = partial)
+            Log.i(TAG, "Heard: $text")
+            handleCommand(text)
+        } catch (e: Exception) {
+            Log.e(TAG, "STT/command error: ${e.message}", e)
+            broadcastState(listening = shouldListen.get(), status = "STT error: ${e.message}", heard = "")
+            updateNotification("STT error")
+        } finally {
+            try { wavFile?.delete() } catch (_: Exception) {}
+        }
+    }
+
+    private fun transcribeWithGroq(wavFile: File, apiKey: String): String? {
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("file", wavFile.name, wavFile.asRequestBody("audio/wav".toMediaType()))
+            .addFormDataPart("model", "whisper-large-v3-turbo")
+            .addFormDataPart("response_format", "json")
+            .build()
+
+        val req = Request.Builder()
+            .url("https://api.groq.com/openai/v1/audio/transcriptions")
+            .addHeader("Authorization", "Bearer $apiKey")
+            .post(body)
+            .build()
+
+        http.newCall(req).execute().use { res ->
+            val raw = res.body?.string().orEmpty()
+            if (!res.isSuccessful) {
+                Log.e(TAG, "Groq STT failed ${res.code}: ${raw.take(300)}")
+                throw RuntimeException("Groq STT ${res.code}")
+            }
+            return try {
+                val text = JSONObject(raw).optString("text", "").trim()
+                text.ifBlank { null }
+            } catch (e: Exception) {
+                Log.e(TAG, "Groq parse error: ${e.message} raw=${raw.take(200)}")
+                null
             }
         }
-
-        override fun onEvent(eventType: Int, params: Bundle?) {}
     }
 
     private fun handleCommand(command: String) {
+        if (isManuallyStopped) return
         Log.i(TAG, "Command: $command")
-        updateNotification("Command: $command")
+        updateNotification("Command: ${command.take(60)}")
         broadcastState(listening = true, status = "Processing...", heard = command)
 
         val result = try {
@@ -214,7 +358,7 @@ class UltronVoiceService : Service() {
         }
         Log.i(TAG, "Result: $result")
         updateNotification(result.take(100))
-        broadcastState(listening = shouldListen && !isMuted, status = result.take(80), heard = command)
+        broadcastState(listening = shouldListen.get() && !isMuted, status = result.take(80), heard = command)
 
         // Broadcast result to UI (MainActivity can listen).
         val b = Intent(ACTION_COMMAND_RESULT).apply {
@@ -223,41 +367,83 @@ class UltronVoiceService : Service() {
             putExtra(EXTRA_RESULT, result)
         }
         sendBroadcast(b)
+
+        // Return to listening state if still active.
+        if (shouldListen.get() && !isMuted && !isManuallyStopped) {
+            broadcastState(listening = true, status = "Listening...", heard = "")
+            updateNotification("Sun raha hoon...")
+        }
     }
 
-    private fun extractBestResult(bundle: Bundle?): String? {
-        val list = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-        return list?.firstOrNull()?.trim()
+    private fun appendPcm16Le(out: ByteArrayOutputStream, shorts: ShortArray, count: Int) {
+        for (i in 0 until count) {
+            val v = shorts[i].toInt()
+            out.write(v and 0xff)
+            out.write((v shr 8) and 0xff)
+        }
     }
 
-    private fun scheduleRestart(delayMs: Long) {
-        if (!shouldListen || isMuted) return
-        mainHandler.postDelayed({
-            if (shouldListen && !isMuted) startRecognizerSafely()
-        }, delayMs)
+    private fun rms(buffer: ShortArray, read: Int): Int {
+        if (read <= 0) return 0
+        var sum = 0.0
+        for (i in 0 until read) {
+            val s = buffer[i].toDouble()
+            sum += s * s
+        }
+        return sqrt(sum / read).toInt()
     }
 
-    private fun stopListening() {
-        shouldListen = false
-        isMuted = false
-        mainHandler.removeCallbacksAndMessages(null)
-        destroyRecognizer()
-        isRunning = false
+    private fun writeWav(pcm: ByteArray, sampleRate: Int, file: File) {
+        val channels = 1
+        val bitsPerSample = 16
+        val byteRate = sampleRate * channels * bitsPerSample / 8
+        val blockAlign = channels * bitsPerSample / 8
+        val dataSize = pcm.size
+        val totalSize = 36 + dataSize
+        FileOutputStream(file).use { out ->
+            fun writeIntLE(v: Int) {
+                out.write(byteArrayOf(
+                    (v and 0xff).toByte(),
+                    ((v shr 8) and 0xff).toByte(),
+                    ((v shr 16) and 0xff).toByte(),
+                    ((v shr 24) and 0xff).toByte()
+                ))
+            }
+            fun writeShortLE(v: Int) {
+                out.write(byteArrayOf(
+                    (v and 0xff).toByte(),
+                    ((v shr 8) and 0xff).toByte()
+                ))
+            }
+            out.write("RIFF".toByteArray())
+            writeIntLE(totalSize)
+            out.write("WAVE".toByteArray())
+            out.write("fmt ".toByteArray())
+            writeIntLE(16)
+            writeShortLE(1)
+            writeShortLE(channels)
+            writeIntLE(sampleRate)
+            writeIntLE(byteRate)
+            writeShortLE(blockAlign)
+            writeShortLE(bitsPerSample)
+            out.write("data".toByteArray())
+            writeIntLE(dataSize)
+            out.write(pcm)
+        }
     }
 
-    private fun destroyRecognizer() {
-        try {
-            recognizer?.setRecognitionListener(null)
-            recognizer?.cancel()
-            recognizer?.destroy()
-        } catch (_: Exception) {
-        } finally {
-            recognizer = null
+    private fun releaseRecorder() {
+        val r = recorder
+        recorder = null
+        if (r != null) {
+            try { r.stop() } catch (_: Exception) {}
+            try { r.release() } catch (_: Exception) {}
         }
     }
 
     override fun onDestroy() {
-        stopListening()
+        isManuallyStopped = true
+        stopListeningInternal()
         broadcastState(listening = false, status = "Stopped", heard = "")
         super.onDestroy()
     }
@@ -282,7 +468,7 @@ class UltronVoiceService : Service() {
                 "Ultron Voice",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Ultron continuous voice listening"
+                description = "Ultron continuous voice listening (silent AudioRecord)"
                 setShowBadge(false)
             }
             val nm = getSystemService(NotificationManager::class.java)
@@ -304,18 +490,5 @@ class UltronVoiceService : Service() {
     private fun updateNotification(text: String) {
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIF_ID, buildNotification(text))
-    }
-
-    private fun errorName(error: Int): String = when (error) {
-        SpeechRecognizer.ERROR_AUDIO -> "ERROR_AUDIO"
-        SpeechRecognizer.ERROR_CLIENT -> "ERROR_CLIENT"
-        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "ERROR_INSUFFICIENT_PERMISSIONS"
-        SpeechRecognizer.ERROR_NETWORK -> "ERROR_NETWORK"
-        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "ERROR_NETWORK_TIMEOUT"
-        SpeechRecognizer.ERROR_NO_MATCH -> "ERROR_NO_MATCH"
-        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "ERROR_RECOGNIZER_BUSY"
-        SpeechRecognizer.ERROR_SERVER -> "ERROR_SERVER"
-        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "ERROR_SPEECH_TIMEOUT"
-        else -> "ERROR_UNKNOWN"
     }
 }

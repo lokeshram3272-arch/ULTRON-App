@@ -2,6 +2,7 @@ package com.ultron.app
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -116,7 +117,7 @@ object UltronTts {
             engine.setAudioAttributes(attrs)
         } catch (e: Exception) {
             Log.w(TAG, "setAudioAttributes failed, falling back to STREAM_MUSIC: ${e.message}")
-            try { engine.setStreamType(TextToSpeech.STREAM_MUSIC) } catch (_: Exception) {}
+            try { engine.setLegacyStreamType(AudioManager.STREAM_MUSIC) } catch (_: Exception) {}
         }
         try { engine.setSpeechRate(1.0f) } catch (_: Exception) {}
         try { engine.setPitch(1.02f) } catch (_: Exception) {}

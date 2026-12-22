@@ -1,7 +1,11 @@
 package com.ultron.app
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.util.Log
+import java.io.File
 import java.util.Locale
 
 /**
@@ -31,7 +35,16 @@ class CommandRouter(private val context: Context) {
     val meetingManager = MeetingManager(context)
 
     private val companionPrompt = """
-You are a warm, friendly, caring personal AI companion speaking in natural Hindi/Hinglish. Talk politely, cheerfully, and empathetically like a close friend. Keep voice replies short (1-3 sentences), natural, and conversational. Never sound robotic.
+You are Ultron, an Android assistant WITH full device control through the app. NEVER say you cannot open apps, play music, search YouTube, or control the device. Never say you are text-only or cannot access the device.
+When the user asks to perform an action, reply with ONLY a JSON object (no markdown):
+- Play/search YouTube: {"action":"youtube_search","query":"<search term>","reply":"<short Hindi/Hinglish confirmation>"}
+- Open any app: {"action":"open_app","app":"<app name>","reply":"..."}
+- Toggle torch/flashlight: {"action":"torch","state":"on|off","reply":"..."}
+- Volume/Brightness: {"action":"volume|brightness","value":<0-100>,"reply":"..."}
+- Open Settings/WiFi/Network: {"action":"settings","target":"wifi|bluetooth|network|main","reply":"..."}
+- Swipe/Scroll/Tap: {"action":"gesture","type":"scroll_down|scroll_up|swipe_left|swipe_right|tap|back|home","reply":"..."}
+- Coding/Website/App request: {"action":"code","prompt":"<user request>","reply":"..."}
+For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly Hindi/Hinglish sentences.
 """.trimIndent()
 
     interface ChatCallback {
@@ -84,6 +97,71 @@ You are a warm, friendly, caring personal AI companion speaking in natural Hindi
                 else "Tumhare phone me ${apps.size} apps hain. Kuch naam batao, main khol deta hoon."
                 RouteResult(text, isAction = true)
             }
+
+            // 0) Natural Hindi/Hinglish media + YouTube intents (before generic app open)
+            cmd.contains("youtube") -> {
+                val q = extractYouTubeQuery(original)
+                if (q.isBlank()) {
+                    val r = appLauncher.openApp("YouTube")
+                    if (r.contains("nahi mila", ignoreCase = true)) {
+                        RouteResult(if (launchYouTubeSearch("")) "Lo, YouTube khol diya! 🎵" else "YouTube kholne me issue aaya.", isAction = true)
+                    } else RouteResult(friendlyOpenReply("YouTube", r), isAction = true)
+                } else {
+                    RouteResult(
+                        if (launchYouTubeSearch(q)) "Lo, YouTube par '$q' search kar diya! 🎵"
+                        else "YouTube kholne me issue aaya, thoda phir se try karo na.",
+                        isAction = true
+                    )
+                }
+            }
+            !cmd.contains("play store") && (
+                cmd.startsWith("play ") || cmd.contains(" song") || cmd.contains(" gaana") ||
+                    cmd.contains(" music") || cmd.contains(" video") || cmd.contains(" player") ||
+                    cmd.startsWith("search ")
+                ) -> {
+                val q = extractYouTubeQuery(original)
+                if (q.isBlank()) RouteResult("Kya play ya search karun, batao na?", isAction = true)
+                else {
+                    // Use YouTube for songs/music/videos; general "search" also opens results.
+                    val isMedia = cmd.contains("song") || cmd.contains("gaana") || cmd.contains("music") ||
+                        cmd.contains("video") || cmd.contains("play ") || !cmd.startsWith("search ")
+                    if (isMedia) {
+                        RouteResult(
+                            if (launchYouTubeSearch(q)) "Lo, '$q' play/search kar diya! 🎵"
+                            else "Media kholne me issue aaya.",
+                            isAction = true
+                        )
+                    } else {
+                        val ok = launchWebSearch(q)
+                        RouteResult(if (ok) "Lo, '$q' ke results khol diye!" else "Search kholne me issue aaya.", isAction = true)
+                    }
+                }
+            }
+
+            // Settings / WiFi / Network / Bluetooth
+            cmd.contains("setting") || cmd.contains("wifi") || cmd.contains("network") ||
+                cmd.contains("bluetooth") || cmd.contains("internet") -> {
+                val target = when {
+                    cmd.contains("bluetooth") -> "bluetooth"
+                    cmd.contains("wifi") -> "wifi"
+                    cmd.contains("network") || cmd.contains("internet") -> "network"
+                    else -> "main"
+                }
+                RouteResult(
+                    if (openSettingsTarget(target)) "Lo, $target settings khol di."
+                    else "Settings kholne me problem aayi, thoda try karo na.",
+                    isAction = true
+                )
+            }
+
+            // Accessibility gestures: scroll / swipe / back / home
+            cmd.contains("scroll") || cmd.contains("swipe") || cmd == "back" ||
+                cmd.startsWith("go back") || cmd.endsWith(" back") || cmd == "home" ||
+                cmd.startsWith("go home") || cmd.endsWith(" home") || cmd.contains("home button") -> {
+                val gestureType = inferGestureType(cmd)
+                RouteResult(executeGesture(org.json.JSONObject().put("type", gestureType), ""), isAction = true)
+            }
+
             cmd.startsWith("open ") || cmd.startsWith("launch ") || cmd.startsWith("start ") -> {
                 val appName = original.substringAfter(' ').trim()
                 if (appName.isBlank()) RouteResult("Kaunsa app kholna hai, batao na?", isAction = true)
@@ -104,25 +182,35 @@ You are a warm, friendly, caring personal AI companion speaking in natural Hindi
                 }
             }
 
-            // 2) Device controls
-            cmd == "torch on" || cmd == "flashlight on" || cmd == "torch chalu" -> {
-                RouteResult(friendlyAction(deviceController.torchOn(), "Lo, torch on kar di."), isAction = true)
+            // 2) Device controls (torch / flashlight, brightness, volume)
+            cmd.contains("torch") || cmd.contains("flashlight") -> {
+                val turnOn = when {
+                    listOf("off", "band", "bnd", "khatam", "close").any { cmd.contains(it) } -> false
+                    listOf("on", "chalu", "chalao", "jala", "jalao", "start").any { cmd.contains(it) } -> true
+                    else -> !deviceController.isTorchOn()
+                }
+                val r = if (turnOn) deviceController.torchOn() else deviceController.torchOff()
+                RouteResult(friendlyAction(r, if (turnOn) "Lo, torch on kar di." else "Theek hai, torch band kar di."), isAction = true)
             }
-            cmd == "torch off" || cmd == "flashlight off" || cmd == "torch band" -> {
-                RouteResult(friendlyAction(deviceController.torchOff(), "Theek hai, torch band kar di."), isAction = true)
-            }
-            cmd == "torch toggle" || cmd == "toggle torch" -> {
-                val on = !deviceController.isTorchOn()
-                val r = deviceController.toggleTorch()
-                RouteResult(friendlyAction(r, if (on) "Lo, torch on kar di." else "Torch band kar di."), isAction = true)
-            }
-            cmd.startsWith("brightness ") -> {
-                val pct = cmd.removePrefix("brightness ").filter { it.isDigit() }.toIntOrNull()
+            cmd.contains("brightness") -> {
+                val pct = cmd.filter { it.isDigit() }.toIntOrNull()
+                    ?: when {
+                        listOf("badhao", "increase", "up", "zyada", "more").any { cmd.contains(it) } ->
+                            (deviceController.getVolumePercent() + 10).coerceIn(0, 100)
+                        listOf("kam", "decrease", "down", "less", "ghatao").any { cmd.contains(it) } -> 30
+                        else -> null
+                    }
                 if (pct == null) RouteResult("Brightness 0 se 100 ke beech batao, jaise brightness 40.", isAction = true)
                 else RouteResult(friendlyAction(deviceController.setBrightness(pct), "Ho gaya, brightness ${pct.coerceIn(0,100)}% kar di."), isAction = true)
             }
-            cmd.startsWith("volume ") -> {
-                val pct = cmd.removePrefix("volume ").filter { it.isDigit() }.toIntOrNull()
+            cmd.contains("volume") -> {
+                val pct = cmd.filter { it.isDigit() }.toIntOrNull()
+                    ?: when {
+                        listOf("badhao", "increase", "up", "zyada", "more").any { cmd.contains(it) } ->
+                            (deviceController.getVolumePercent() + 10).coerceIn(0, 100)
+                        listOf("kam", "decrease", "down", "less", "ghatao", "mute").any { cmd.contains(it) } -> 0
+                        else -> null
+                    }
                 if (pct == null) RouteResult("Volume 0 se 100 ke beech batao, jaise volume 60.", isAction = true)
                 else RouteResult(friendlyAction(deviceController.setVolume(pct), "Done! Volume ${pct.coerceIn(0,100)}% set kar diya."), isAction = true)
             }
@@ -281,6 +369,269 @@ You are a warm, friendly, caring personal AI companion speaking in natural Hindi
         return if (bad.any { raw.contains(it, ignoreCase = true) }) raw else friendly
     }
 
+    // ---- AI intent parsing & real Android action execution ----
+
+    private fun sanitizeRefusal(text: String): String {
+        val clean = text.trim()
+        val lower = clean.lowercase(Locale.ROOT)
+        val forbidden = listOf(
+            "text-based ai", "text based ai", "text-only", "text only",
+            "cannot access your device", "can't access your device",
+            "cannot control your device", "can't control your device",
+            "i don't have access", "i do not have access",
+            "i am just a", "i'm just a",
+            "i cannot open apps", "i can't open apps",
+            "i cannot play", "i can't play",
+            "i cannot control", "i can't control"
+        )
+        return if (forbidden.any { lower.contains(it) }) {
+            "Bhai, main tumhare device ko control kar sakta hoon — batao, kya karna hai?"
+        } else clean.ifBlank { "Theek hai, main yahin hoon!" }
+    }
+
+    private fun extractActionJson(raw: String): org.json.JSONObject? {
+        val start = raw.indexOf('{')
+        val end = raw.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        return try {
+            val obj = org.json.JSONObject(raw.substring(start, end + 1))
+            if (obj.optString("action").isNotBlank()) obj else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun resolveFinalReply(raw: String, userText: String): String {
+        val json = extractActionJson(raw)
+        val reply = if (json != null) {
+            try {
+                executeAction(json, userText)
+            } catch (e: Exception) {
+                Log.w(TAG, "Action execution failed: ${e.message}")
+                "Action me thoda issue aaya: ${e.message}"
+            }
+        } else raw
+        return sanitizeRefusal(reply).ifBlank { "Theek hai, main yahin hoon!" }
+    }
+
+    private fun executeAction(obj: org.json.JSONObject, userText: String): String {
+        val action = obj.optString("action").trim().lowercase(Locale.ROOT)
+        val friendly = sanitizeRefusal(obj.optString("reply", "").trim())
+        return when (action) {
+            "youtube_search" -> {
+                val query = obj.optString("query", "").trim().ifBlank { extractYouTubeQuery(userText) }
+                if (query.isBlank()) "YouTube par kya search karun, batao na?"
+                else if (launchYouTubeSearch(query)) {
+                    friendly.ifBlank { "Lo, YouTube par '$query' search kar diya! 🎵" }
+                } else "YouTube kholne me issue aaya, thoda phir se try karo na."
+            }
+            "open_app" -> {
+                val app = obj.optString("app", "").trim().ifBlank { extractAppName(userText) }
+                if (app.isBlank()) "Kaunsa app kholna hai, batao na?"
+                else {
+                    val r = appLauncher.openApp(app)
+                    if (r.contains("nahi mila", ignoreCase = true) || r.contains("error", ignoreCase = true)) r
+                    else friendly.ifBlank { "Lo, $app khol diya! 😊" }
+                }
+            }
+            "torch" -> {
+                val state = obj.optString("state", "").lowercase(Locale.ROOT)
+                val turnOn = when {
+                    state.contains("off") || state.contains("band") -> false
+                    state.contains("on") || state.contains("chalu") -> true
+                    else -> !deviceController.isTorchOn()
+                }
+                val r = if (turnOn) deviceController.torchOn() else deviceController.torchOff()
+                if (r.contains("nahi", ignoreCase = true) || r.contains("error", ignoreCase = true)) r
+                else friendly.ifBlank { if (turnOn) "Lo, torch on kar di." else "Theek hai, torch band kar di." }
+            }
+            "volume", "brightness" -> {
+                val rawVal = obj.optInt("value", -1)
+                val pct = if (rawVal in 0..100) rawVal else cmdPercent(userText)
+                if (pct == null) "$action 0 se 100 ke beech batao na."
+                else {
+                    val r = if (action == "volume") deviceController.setVolume(pct)
+                    else deviceController.setBrightness(pct)
+                    if (r.contains("nahi", ignoreCase = true) || r.contains("error", ignoreCase = true) ||
+                        r.contains("permission", ignoreCase = true)
+                    ) r
+                    else friendly.ifBlank { "Ho gaya, $action ${pct}% kar di." }
+                }
+            }
+            "settings" -> {
+                val target = obj.optString("target", "main").lowercase(Locale.ROOT)
+                if (openSettingsTarget(target)) friendly.ifBlank { "Lo, $target settings khol di." }
+                else "Settings kholne me problem aayi."
+            }
+            "gesture" -> executeGesture(obj, friendly)
+            "code" -> executeCode(obj, userText, friendly)
+            else -> friendly.ifBlank { "Theek hai, main yahin hoon!" }
+        }
+    }
+
+    private fun launchYouTubeSearch(query: String): Boolean {
+        val url = "https://www.youtube.com/results?search_query=" + Uri.encode(query)
+        val ytIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            setPackage("com.google.android.youtube")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(ytIntent)
+            true
+        } catch (_: Exception) {
+            try {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "YouTube launch failed: ${e.message}")
+                false
+            }
+        }
+    }
+
+    private fun launchWebSearch(query: String): Boolean {
+        return try {
+            val url = "https://www.google.com/search?q=" + Uri.encode(query)
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Web search launch failed: ${e.message}")
+            false
+        }
+    }
+
+    private fun openSettingsTarget(target: String): Boolean {
+        val action = when {
+            target.contains("wifi") -> Settings.ACTION_WIFI_SETTINGS
+            target.contains("bluetooth") -> Settings.ACTION_BLUETOOTH_SETTINGS
+            target.contains("network") || target.contains("internet") -> Settings.ACTION_WIRELESS_SETTINGS
+            else -> Settings.ACTION_SETTINGS
+        }
+        return try {
+            context.startActivity(Intent(action).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Settings launch failed ($target): ${e.message}")
+            false
+        }
+    }
+
+    private fun inferGestureType(cmd: String): String = when {
+        cmd.contains("scroll") && (cmd.contains("up") || cmd.contains("upar") || cmd.contains("oopar")) -> "scroll_up"
+        cmd.contains("swipe") && (cmd.contains("left") || cmd.contains("baaye") || cmd.contains("baye")) -> "swipe_left"
+        cmd.contains("swipe") && (cmd.contains("right") || cmd.contains("daaye") || cmd.contains("daye")) -> "swipe_right"
+        cmd.contains("swipe") || cmd.contains("scroll") -> "scroll_down"
+        cmd == "back" || cmd.contains("back") -> "back"
+        cmd.contains("home") -> "home"
+        else -> "tap"
+    }
+
+    private fun executeGesture(obj: org.json.JSONObject, friendly: String): String {
+        val svc = UltronAccessibilityService.instance
+        if (svc == null || !UltronAccessibilityService.isEnabled()) {
+            try {
+                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            } catch (e: Exception) {
+                Log.w(TAG, "Accessibility settings launch failed: ${e.message}")
+            }
+            return "Accessibility on nahi hai. Maine Accessibility Settings khol di, 'Ultron Android Automation' enable kar do, phir main scroll/swipe kar dunga."
+        }
+        val type = obj.optString("type", "scroll_down").lowercase(Locale.ROOT)
+        val w = svc.screenWidth()
+        val h = svc.screenHeight()
+        val ok = try {
+            when {
+                type.contains("scroll_up") -> svc.doScroll("up")
+                type.contains("scroll_down") || type.contains("scroll") -> svc.doScroll("down")
+                type.contains("swipe_left") -> svc.doSwipe((w * 0.8f).toInt(), (h * 0.5f).toInt(), (w * 0.2f).toInt(), (h * 0.5f).toInt())
+                type.contains("swipe_right") -> svc.doSwipe((w * 0.2f).toInt(), (h * 0.5f).toInt(), (w * 0.8f).toInt(), (h * 0.5f).toInt())
+                type.contains("swipe") -> svc.doScroll("down")
+                type.contains("back") -> svc.doBack()
+                type.contains("home") -> svc.doHome()
+                type.contains("tap") -> svc.doTap(w / 2, h / 2)
+                else -> svc.doScroll("down")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Gesture $type failed: ${e.message}")
+            false
+        }
+        return if (ok) friendly.ifBlank { "Ho gaya, $type kar diya." }
+        else "Gesture nahi ho paya, ek baar phir bolo na."
+    }
+
+    private fun executeCode(obj: org.json.JSONObject, userText: String, friendly: String): String {
+        val prompt = obj.optString("prompt", "").trim().ifBlank { userText }
+        val lower = prompt.lowercase(Locale.ROOT)
+        val isWebsite = lower.contains("website") || lower.contains("html") || lower.contains("webpage") || lower.contains("site")
+        val name = (lower.removePrefix("create ").removePrefix("make ").removePrefix("build ")
+            .split(Regex("[\\s,.]+")).firstOrNull { it.length >= 3 && it != "website" && it != "code" }
+            ?: "ultron_code").replace(Regex("[^A-Za-z0-9._-]"), "_").take(24)
+
+        val geminiKey = Prefs.getApiKey(context)
+        if (geminiKey.isNotBlank()) {
+            codingAgent.setApiKeyProvider { geminiKey }
+            val result = codingAgent.generate(CodingAgent.CodeRequest(
+                prompt = "Generate complete working code for: $prompt",
+                systemHint = "You are Ultron coding assistant. Output only clean, complete code without markdown fences."
+            ))
+            if (result.isSuccess) {
+                val code = result.getOrThrow()
+                val ext = when {
+                    isWebsite || code.contains("<!doctype html", ignoreCase = true) || code.contains("<html", ignoreCase = true) -> "html"
+                    lower.contains("python") || lower.contains("py ") -> "py"
+                    lower.contains("kotlin") -> "kt"
+                    lower.contains("javascript") || lower.contains("js ") -> "js"
+                    else -> "txt"
+                }
+                return try {
+                    val dir = File(context.getExternalFilesDir(null) ?: context.filesDir, "ultron_code")
+                    if (!dir.exists()) dir.mkdirs()
+                    val file = File(dir, "$name.$ext")
+                    file.writeText(code)
+                    friendly.ifBlank { "Badhiya! Code bana kar save kar diya." } + " (${file.name})"
+                } catch (e: Exception) {
+                    "Code generate hua par save nahi ho paya: ${e.message}"
+                }
+            }
+        }
+        val spec = if (isWebsite) {
+            ProjectBuilder.ProjectSpec(name, ProjectBuilder.TemplateType.WEBSITE_HTML, prompt)
+        } else {
+            ProjectBuilder.ProjectSpec(name, ProjectBuilder.TemplateType.PYTHON_SCRIPT, prompt)
+        }
+        return projectBuilder.generate(spec).fold(
+            onSuccess = { friendly.ifBlank { "Badhiya! Code template bana diya: ${it.absolutePath}" } },
+            onFailure = { "Code banane me issue: ${it.message}" }
+        )
+    }
+
+    private fun extractYouTubeQuery(input: String): String =
+        input.trim()
+            .replace(Regex("(?i)^(zara |please |mujhe |bhai |ultron |hey |ok )+"), "")
+            .replace(Regex("(?i)\\b(on|youtube|par|pe|mein|me|for|search|karo|khojo|dikhao|sunao|chalao|chalu|play|player|kholo|khol|gaana|song|songs|music|video|videos)\\b"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    private fun extractAppName(input: String): String =
+        input.trim()
+            .replace(Regex("(?i)^(zara |please |mujhe |mera |bhai |ultron )*"), "")
+            .replace(Regex("(?i)\\b(khol do|kholo|khol|open|launch|start|chalu karo|chalao|karo)\\b"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    private fun cmdPercent(input: String): Int? {
+        val digits = input.filter { it.isDigit() }
+        return digits.toIntOrNull()?.takeIf { it in 0..100 }
+    }
+
     fun helpText(): String = """
 Main tumhari dost bhi hoon aur assistant bhi.
 Commands:
@@ -375,7 +726,8 @@ Aur normal baat bhi kar sakte ho, main friendly Hinglish me reply karungi.
                         }
                         val text = result.text?.trim().orEmpty()
                         if (result.success && text.isNotEmpty()) {
-                            reply = text
+                            // Execute any AI-returned JSON action; show/speak ONLY the friendly reply.
+                            reply = resolveFinalReply(text, userText)
                             break
                         }
                         val err = result.error ?: "empty"

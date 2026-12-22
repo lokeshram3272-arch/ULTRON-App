@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Ultron V2</string>
+    <string name="accessibility_service_description">Ultron automation service to help open apps, scroll, and assist hands-free.</string>
 </resources>

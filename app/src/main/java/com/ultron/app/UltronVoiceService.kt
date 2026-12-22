@@ -28,13 +28,28 @@ class UltronVoiceService : Service() {
         private const val TAG = "UltronVoice"
         private const val CHANNEL_ID = "ultron_voice_channel"
         private const val NOTIF_ID = 1001
+
+        // Existing actions (used by MainActivity / other callers)
         const val ACTION_START = "com.ultron.app.action.START_LISTEN"
         const val ACTION_STOP = "com.ultron.app.action.STOP_LISTEN"
         const val ACTION_COMMAND_RESULT = "com.ultron.app.action.COMMAND_RESULT"
         const val EXTRA_COMMAND = "extra_command"
         const val EXTRA_RESULT = "extra_result"
 
+        // Actions/extras used by VoiceCallActivity
+        const val ACTION_START_LISTEN = "com.ultron.app.action.START_LISTEN" // alias of ACTION_START
+        const val ACTION_MUTE = "com.ultron.app.action.MUTE"
+        const val ACTION_UNMUTE = "com.ultron.app.action.UNMUTE"
+        const val ACTION_END = "com.ultron.app.action.END"
+        const val ACTION_STATE = "com.ultron.app.action.STATE"
+
+        const val EXTRA_LISTENING = "extra_listening"
+        const val EXTRA_MUTED = "extra_muted"
+        const val EXTRA_STATUS = "extra_status"
+        const val EXTRA_HEARD = "extra_heard"
+
         @Volatile var isRunning: Boolean = false
+        @Volatile var isMuted: Boolean = false
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -50,18 +65,35 @@ class UltronVoiceService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP -> {
+            ACTION_STOP, ACTION_END -> {
                 stopListening()
+                broadcastState(listening = false, status = "Stopped", heard = "")
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
-            else -> {
-                startAsForeground("Ultron sun raha hai...")
+            ACTION_MUTE -> {
+                isMuted = true
+                pauseListening()
+                updateNotification("Muted")
+                broadcastState(listening = false, status = "Muted", heard = "")
+                return START_STICKY
+            }
+            ACTION_UNMUTE, ACTION_START, ACTION_START_LISTEN -> {
+                startAsForeground(if (isMuted) "Ultron sun raha hai..." else "Ultron sun raha hai...")
+                if (intent?.action == ACTION_UNMUTE) isMuted = false
+                if (intent?.action == ACTION_START || intent?.action == ACTION_START_LISTEN) isMuted = false
                 startListening()
+                return START_STICKY
+            }
+            else -> {
+                // Default: start listening (safe for null action start)
+                startAsForeground("Ultron sun raha hai...")
+                isMuted = false
+                startListening()
+                return START_STICKY
             }
         }
-        return START_STICKY
     }
 
     private fun startAsForeground(text: String) {
@@ -76,13 +108,24 @@ class UltronVoiceService : Service() {
 
     private fun startListening() {
         shouldListen = true
+        isMuted = false
+        broadcastState(listening = true, status = "Ultron is listening...", heard = "")
         mainHandler.post { startRecognizerSafely() }
     }
 
+    private fun pauseListening() {
+        shouldListen = false
+        mainHandler.removeCallbacksAndMessages(null)
+        destroyRecognizer()
+        // keep service running (foreground) but not listening
+        isRunning = true
+    }
+
     private fun startRecognizerSafely() {
-        if (!shouldListen) return
+        if (!shouldListen || isMuted) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             updateNotification("Speech recognition available nahi hai.")
+            broadcastState(listening = false, status = "Speech recognition unavailable", heard = "")
             scheduleRestart(2000)
             return
         }
@@ -93,9 +136,11 @@ class UltronVoiceService : Service() {
             }
             recognizer?.startListening(buildRecognizerIntent())
             updateNotification("Sun raha hoon... bolo bhai.")
+            broadcastState(listening = true, status = "Ultron is listening...", heard = "")
             Log.i(TAG, "Recognizer started")
         } catch (e: Exception) {
             Log.e(TAG, "Start failed: ${e.message}", e)
+            broadcastState(listening = false, status = "Mic start error, retrying...", heard = "")
             scheduleRestart(1200)
         }
     }
@@ -114,6 +159,7 @@ class UltronVoiceService : Service() {
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
             Log.i(TAG, "Ready for speech")
+            broadcastState(listening = true, status = "Listening...", heard = "")
         }
 
         override fun onBeginningOfSpeech() {}
@@ -124,6 +170,7 @@ class UltronVoiceService : Service() {
         override fun onError(error: Int) {
             val name = errorName(error)
             Log.w(TAG, "Recognizer error: $name ($error)")
+            broadcastState(listening = shouldListen && !isMuted, status = "Retrying ($name)...", heard = "")
             // Continuous restart loop for all errors (silence, no match, busy, etc.)
             val delay = when (error) {
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
@@ -148,6 +195,7 @@ class UltronVoiceService : Service() {
             val partial = extractBestResult(partialResults)
             if (!partial.isNullOrBlank()) {
                 updateNotification("Suna: $partial")
+                broadcastState(listening = true, status = "Hearing...", heard = partial)
             }
         }
 
@@ -157,6 +205,8 @@ class UltronVoiceService : Service() {
     private fun handleCommand(command: String) {
         Log.i(TAG, "Command: $command")
         updateNotification("Command: $command")
+        broadcastState(listening = true, status = "Processing...", heard = command)
+
         val result = try {
             router.processCommand(command)
         } catch (e: Exception) {
@@ -164,6 +214,7 @@ class UltronVoiceService : Service() {
         }
         Log.i(TAG, "Result: $result")
         updateNotification(result.take(100))
+        broadcastState(listening = shouldListen && !isMuted, status = result.take(80), heard = command)
 
         // Broadcast result to UI (MainActivity can listen).
         val b = Intent(ACTION_COMMAND_RESULT).apply {
@@ -180,14 +231,15 @@ class UltronVoiceService : Service() {
     }
 
     private fun scheduleRestart(delayMs: Long) {
-        if (!shouldListen) return
+        if (!shouldListen || isMuted) return
         mainHandler.postDelayed({
-            if (shouldListen) startRecognizerSafely()
+            if (shouldListen && !isMuted) startRecognizerSafely()
         }, delayMs)
     }
 
     private fun stopListening() {
         shouldListen = false
+        isMuted = false
         mainHandler.removeCallbacksAndMessages(null)
         destroyRecognizer()
         isRunning = false
@@ -206,10 +258,22 @@ class UltronVoiceService : Service() {
 
     override fun onDestroy() {
         stopListening()
+        broadcastState(listening = false, status = "Stopped", heard = "")
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun broadcastState(listening: Boolean, status: String, heard: String) {
+        val i = Intent(ACTION_STATE).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_LISTENING, listening)
+            putExtra(EXTRA_MUTED, isMuted)
+            putExtra(EXTRA_STATUS, status)
+            putExtra(EXTRA_HEARD, heard)
+        }
+        sendBroadcast(i)
+    }
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

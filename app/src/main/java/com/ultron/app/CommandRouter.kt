@@ -1,8 +1,10 @@
 package com.ultron.app
 
+import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
 import java.io.File
@@ -449,6 +451,23 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
     }
 
     private fun launchYouTubeSearch(query: String): Boolean {
+        // 1) Direct playback/search inside the YouTube app (auto-play intent).
+        if (query.isNotBlank()) {
+            val playIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+                setPackage("com.google.android.youtube")
+                putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+                putExtra(SearchManager.QUERY, query)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                context.startActivity(playIntent)
+                return true
+            } catch (_: Exception) {
+                // fall through to search URL
+            }
+        }
+
+        // 2) Fallback: open YouTube search results.
         val url = "https://www.youtube.com/results?search_query=" + Uri.encode(query)
         val ytIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
             setPackage("com.google.android.youtube")
@@ -529,9 +548,10 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
         val ok = try {
             when {
                 type.contains("scroll_up") -> svc.doScroll("up")
-                type.contains("scroll_down") || type.contains("scroll") -> svc.doScroll("down")
+                type.contains("scroll_down") -> svc.doScroll("down")
                 type.contains("swipe_left") -> svc.doSwipe((w * 0.8f).toInt(), (h * 0.5f).toInt(), (w * 0.2f).toInt(), (h * 0.5f).toInt())
                 type.contains("swipe_right") -> svc.doSwipe((w * 0.2f).toInt(), (h * 0.5f).toInt(), (w * 0.8f).toInt(), (h * 0.5f).toInt())
+                type.contains("scroll") -> svc.doScroll("down")
                 type.contains("swipe") -> svc.doScroll("down")
                 type.contains("back") -> svc.doBack()
                 type.contains("home") -> svc.doHome()

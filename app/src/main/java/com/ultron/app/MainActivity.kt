@@ -216,7 +216,9 @@ class MainActivity : AppCompatActivity() {
         micBadge = makeBadge("MIC"); voiceBadge = makeBadge("VOICE"); notifBadge = makeBadge("NL")
         val keysBadge = makeBadge("⚙ KEY")
         micBadge.setOnClickListener { onMicBadgeTap() }
-        voiceBadge.setOnClickListener { toggleListening() }
+        voiceBadge.setOnClickListener {
+            if (UltronVoiceService.isRunning) stopVoiceService() else ensureVoicePermissionsAndStart(manualOnce = false)
+        }
         notifBadge.setOnClickListener { openNotificationAccessSettings() }
         keysBadge.setOnClickListener { showApiKeysDialog() }
         badges.addView(micBadge); badges.addView(spaceW(6)); badges.addView(voiceBadge)
@@ -407,10 +409,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleListening() {
-        if (UltronVoiceService.isRunning) stopVoiceService() else ensureVoicePermissionsAndStart()
+        if (UltronVoiceService.isRunning) stopVoiceService() else ensureVoicePermissionsAndStart(manualOnce = true)
     }
 
-    private fun ensureVoicePermissionsAndStart() {
+    private fun ensureVoicePermissionsAndStart(manualOnce: Boolean = false) {
         val missing = mutableListOf<String>()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             missing.add(Manifest.permission.RECORD_AUDIO)
@@ -421,7 +423,7 @@ class MainActivity : AppCompatActivity() {
             missing.add(Manifest.permission.POST_NOTIFICATIONS)
         }
         if (missing.isNotEmpty()) { permissionLauncher.launch(missing.toTypedArray()); return }
-        startVoiceService()
+        startVoiceService(manualOnce = manualOnce)
     }
 
     private fun onMicBadgeTap() {
@@ -434,13 +436,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun startVoiceService() {
-        val intent = Intent(this, UltronVoiceService::class.java).apply { action = UltronVoiceService.ACTION_START }
+    private fun startVoiceService(manualOnce: Boolean = false) {
+        val intent = Intent(this, UltronVoiceService::class.java).apply {
+            action = if (manualOnce) UltronVoiceService.ACTION_LISTEN_ONCE else UltronVoiceService.ACTION_START
+        }
         ContextCompat.startForegroundService(this, intent)
-        addSystemMessage("Voice listening started (silent mode).")
+        addSystemMessage(if (manualOnce) "Mic tap: sun raha hoon (5s)..." else "Voice listening started (background silent mode).")
         updateStatusUi()
         setAvatarMode(Mode.LISTENING)
-        Toast.makeText(this, "Ultron listening", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, if (manualOnce) "Sun raha hoon..." else "Ultron listening", Toast.LENGTH_SHORT).show()
     }
 
     private fun stopVoiceService() {

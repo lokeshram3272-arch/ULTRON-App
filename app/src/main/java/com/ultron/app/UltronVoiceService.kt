@@ -53,6 +53,7 @@ class UltronVoiceService : Service() {
         const val ACTION_END = "com.ultron.app.action.END"
         const val ACTION_STATE = "com.ultron.app.action.STATE"
         const val ACTION_HEARD = "com.ultron.app.action.HEARD"
+        const val ACTION_LISTEN_ONCE = "com.ultron.app.action.LISTEN_ONCE"
 
         const val EXTRA_LISTENING = "extra_listening"
         const val EXTRA_MUTED = "extra_muted"
@@ -73,7 +74,10 @@ class UltronVoiceService : Service() {
     private val minVoicedMs = 400L // sustained speech required before sending to Whisper
     private val maxUtteranceMs = 6000L // safe cap: always flush audio
     private val ttsCooldownMs = 450L // ignore mic briefly after TTS ends to avoid echo loop
-    private val vadThreshold = 850 // raised: ignore light fan/room noise, but still catch speech
+    private val vadThreshold = 850 // raised: ignore light fan/room noise (background mode)
+    private val manualVadThreshold = 350 // lower threshold for explicit mic-tap capture
+    private val manualTimeoutMs = 5000L // hard timeout: manual listen never hangs forever
+    private val manualMinPcmBytes = 1600 // >= 50ms for manual capture
     private val minPcmBytes = 3200 // >= 100ms of 16kHz 16-bit mono PCM
 
     private var audioThread: Thread? = null
@@ -113,18 +117,27 @@ class UltronVoiceService : Service() {
                 broadcastState(listening = false, status = "Muted", heard = "")
                 return START_STICKY
             }
-            ACTION_UNMUTE, ACTION_START, ACTION_START_LISTEN -> {
+            ACTION_LISTEN_ONCE -> {
+                // Manual mic tap: one active capture with lower threshold + hard timeout, then exit.
                 isManuallyStopped = false
                 isMuted = false
                 startAsForeground("Ultron sun raha hai...")
-                startListening()
+                startListening(manualOnce = true)
+                return START_NOT_STICKY
+            }
+            ACTION_UNMUTE, ACTION_START, ACTION_START_LISTEN -> {
+                // VOICE ON / background listening: silent-gated VAD (higher threshold) to avoid ghost triggers.
+                isManuallyStopped = false
+                isMuted = false
+                startAsForeground("Ultron sun raha hai...")
+                startListening(manualOnce = false)
                 return START_STICKY
             }
             else -> {
                 isManuallyStopped = false
                 isMuted = false
                 startAsForeground("Ultron sun raha hai...")
-                startListening()
+                startListening(manualOnce = false)
                 return START_STICKY
             }
         }
@@ -140,7 +153,11 @@ class UltronVoiceService : Service() {
         isRunning = true
     }
 
-    private fun startListening() {
+    private fun startListening(manualOnce: Boolean = false) {
+        // If a manual tap arrives while a background loop is active, stop the old loop first.
+        if (manualOnce && shouldListen.get()) {
+            pauseListening()
+        }
         if (shouldListen.get()) {
             broadcastState(listening = true, status = "Ultron is listening...", heard = "")
             return
@@ -162,9 +179,9 @@ class UltronVoiceService : Service() {
         shouldListen.set(true)
         isRunning = true
         broadcastState(listening = true, status = "Ultron is listening...", heard = "")
-        updateNotification("Sun raha hoon... (silent mode)")
+        updateNotification(if (manualOnce) "Sun raha hoon... (manual)" else "Sun raha hoon... (silent mode)")
 
-        audioThread = Thread({ audioLoop() }, "ultron-audio-loop").apply { start() }
+        audioThread = Thread({ audioLoop(manualOnce) }, "ultron-audio-loop").apply { start() }
     }
 
     private fun pauseListening() {
@@ -190,7 +207,7 @@ class UltronVoiceService : Service() {
         }
     }
 
-    private fun audioLoop() {
+    private fun audioLoop(manualOnce: Boolean = false) {
         val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
         if (minBuf == AudioRecord.ERROR || minBuf == AudioRecord.ERROR_BAD_VALUE) {
             Log.e(TAG, "Invalid min buffer size: $minBuf")
@@ -231,11 +248,14 @@ class UltronVoiceService : Service() {
         var lastVoiceMs = 0L
         var voicedMs = 0L
         var lastTtsSpeakingMs = 0L
+        val activeVadThreshold = if (manualOnce) manualVadThreshold else vadThreshold
+        val activeMinPcmBytes = if (manualOnce) manualMinPcmBytes else minPcmBytes
+        val listenStartMs = System.currentTimeMillis()
 
         try {
             localRecorder.startRecording()
-            Log.i(TAG, "AudioRecord started (silent, no SpeechRecognizer), vadThreshold=$vadThreshold")
-            broadcastState(listening = true, status = "Listening...", heard = "")
+            Log.i(TAG, "AudioRecord started (manualOnce=$manualOnce, vad=$activeVadThreshold)")
+            broadcastState(listening = true, status = if (manualOnce) "Listening (tap)..." else "Listening...", heard = "")
 
             while (shouldListen.get() && !isManuallyStopped && !isMuted) {
                 val now = System.currentTimeMillis()
@@ -254,6 +274,12 @@ class UltronVoiceService : Service() {
                     Thread.sleep(30)
                     continue
                 }
+                // Manual tap must never hang: hard timeout always ends capture.
+                if (manualOnce && !speaking && (System.currentTimeMillis() - listenStartMs) >= manualTimeoutMs) {
+                    Log.i(TAG, "Manual listen timeout (${manualTimeoutMs}ms) with no speech")
+                    broadcastHeard("Kuch sunai nahi diya (timeout). Mic tap karke phir se bolo na.")
+                    break
+                }
 
                 val read = localRecorder.read(shorts, 0, shorts.size)
                 if (read < 0) {
@@ -271,19 +297,19 @@ class UltronVoiceService : Service() {
                 val frameMs = ((read * 1000L) / sampleRate).coerceAtLeast(10L)
 
                 if (!speaking) {
-                    if (level >= vadThreshold) {
+                    if (level >= activeVadThreshold) {
                         speaking = true
                         speechStartMs = nowFrame
                         lastVoiceMs = nowFrame
                         voicedMs = frameMs
                         speechBuffer.reset()
                         appendPcm16Le(speechBuffer, shorts, read)
-                        Log.d(TAG, "VAD speech start rms=$level")
+                        Log.d(TAG, "VAD speech start rms=$level threshold=$activeVadThreshold")
                         broadcastState(listening = true, status = "Hearing...", heard = "")
                     }
                 } else {
                     appendPcm16Le(speechBuffer, shorts, read)
-                    if (level >= vadThreshold) {
+                    if (level >= activeVadThreshold) {
                         lastVoiceMs = nowFrame
                         voicedMs += frameMs
                     }
@@ -291,20 +317,27 @@ class UltronVoiceService : Service() {
                     val speechElapsed = nowFrame - speechStartMs
                     val reachedSilence = silenceElapsed >= silenceMs
                     val reachedMax = speechElapsed >= maxUtteranceMs
+                    val manualHardTimeout = manualOnce && speechElapsed >= manualTimeoutMs
 
-                    if (reachedSilence || reachedMax) {
+                    if (reachedSilence || reachedMax || manualHardTimeout) {
                         val utteranceMs = speechElapsed
                         val pcm = speechBuffer.toByteArray()
                         val voiced = voicedMs
                         speechBuffer.reset()
                         speaking = false
                         voicedMs = 0L
-                        Log.i(TAG, "Utterance ready: ${utteranceMs}ms voiced=${voiced}ms ${pcm.size} bytes silence=$reachedSilence max=$reachedMax")
-                        if (utteranceMs >= minSpeechMs && voiced >= minVoicedMs && pcm.size >= minPcmBytes) {
+                        Log.i(TAG, "Utterance ready: ${utteranceMs}ms voiced=${voiced}ms ${pcm.size} bytes silence=$reachedSilence max=$reachedMax manual=$manualOnce")
+                        if (utteranceMs >= minSpeechMs && (manualOnce || voiced >= minVoicedMs) && pcm.size >= activeMinPcmBytes) {
                             handleUtterance(pcm)
                         } else {
-                            Log.d(TAG, "Discarded noise/short utterance (voiced=${voiced}ms, rmsLast=$level)")
+                            val msg = "Audio chhota/noise tha (voiced=${voiced}ms). Phir se clearly bolo na."
+                            Log.d(TAG, msg)
+                            broadcastHeard(msg)
                             broadcastState(listening = shouldListen.get(), status = "Listening...", heard = "")
+                        }
+                        if (manualOnce) {
+                            // Manual tap = single capture, never hang.
+                            break
                         }
                     }
                 }
@@ -316,7 +349,14 @@ class UltronVoiceService : Service() {
             try { localRecorder.stop() } catch (_: Exception) {}
             try { localRecorder.release() } catch (_: Exception) {}
             if (recorder === localRecorder) recorder = null
-            Log.i(TAG, "AudioRecord stopped/released")
+            if (manualOnce) {
+                shouldListen.set(false)
+                isRunning = false
+                broadcastState(listening = false, status = "Tap avatar to listen", heard = "")
+                try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+                // Keep service alive (idle) so async TTS/reply callbacks are not killed by onDestroy race.
+            }
+            Log.i(TAG, "AudioRecord stopped/released (manualOnce=$manualOnce)")
         }
     }
 
@@ -331,7 +371,7 @@ class UltronVoiceService : Service() {
             broadcastState(listening = false, status = msg, heard = "")
             return
         }
-        if (pcm.isEmpty() || pcm.size % 2 != 0 || pcm.size < minPcmBytes) {
+        if (pcm.isEmpty() || pcm.size % 2 != 0 || pcm.size < manualMinPcmBytes) {
             val msg = "Audio chunk invalid/too short (${pcm.size} bytes); phir se bolo na."
             Log.w(TAG, msg)
             broadcastHeard(msg)

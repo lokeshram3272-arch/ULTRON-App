@@ -55,13 +55,18 @@ You are a warm, friendly, caring personal AI companion speaking in natural Hindi
 
     fun handleUserMessage(rawInput: String, onFinal: (RouteResult) -> Unit) {
         val routed = route(rawInput)
-        if (routed.isAction || routed.isPending) {
-            onFinal(routed)
+        // Device actions execute directly; everything else goes to the AI companion brain.
+        if (routed.isAction) {
+            onFinal(routed.copy(text = routed.text.ifBlank { "Bhai, kuch aur bolo na?" }))
             return
         }
         val original = rawInput.trim()
+        // All HTTP calls happen on a background Thread inside fetchCompanionReply.
         fetchCompanionReply(original) { reply ->
-            onFinal(RouteResult(text = reply, isAction = false, isPending = false, speak = true))
+            val safe = reply.trim().ifBlank {
+                "Bhai, upar Settings (Key) button mein apni API keys paste karke Save karo."
+            }
+            onFinal(RouteResult(text = safe, isAction = false, isPending = false, speak = true))
         }
     }
 
@@ -238,7 +243,7 @@ You are a warm, friendly, caring personal AI companion speaking in natural Hindi
             cmd == "help" -> RouteResult(helpText(), isAction = true)
 
             // Not a device command => companion chat
-            else -> RouteResult("", isAction = false, isPending = true)
+            else -> RouteResult("Bhai, ek second...", isAction = false, isPending = true)
         }
     }
 
@@ -321,25 +326,30 @@ Aur normal baat bhi kar sakte ho, main friendly Hinglish me reply karungi.
             onReply("Bhai, upar Settings (Key) button mein apni API keys paste karke Save karo.")
             return
         }
+        // Never on the Main thread: NetworkOnMainThreadException would otherwise be swallowed.
         Thread {
             val failures = mutableListOf<String>()
             var reply: String? = null
-            for (provider in providers) {
-                try {
-                    val result = callProvider(provider, userText)
-                    if (result.success && result.text != null) {
-                        reply = result.text
-                        break
+            try {
+                for (provider in providers) {
+                    try {
+                        val result = callProvider(provider, userText)
+                        val text = result.text?.trim().orEmpty()
+                        if (result.success && text.isNotEmpty()) {
+                            reply = text
+                            break
+                        }
+                        failures.add("${provider.name}: ${result.error ?: "empty"}")
+                    } catch (e: Exception) {
+                        failures.add("${provider.name}: ${e.message ?: "error"}")
                     }
-                    failures.add("${provider.name}: ${result.error ?: "empty"}")
-                } catch (e: Exception) {
-                    val msg = e.message ?: "timeout/error"
-                    failures.add("${provider.name}: $msg")
                 }
+            } catch (e: Exception) {
+                failures.add("Brain: ${e.message ?: "error"}")
             }
             val finalReply = reply?.trim()?.takeIf { it.isNotEmpty() }
-                ?: ("Keys fail ho gayi — " + failures.joinToString(" | "))
-            onReply(finalReply)
+                ?: ("Keys fail ho gayi — " + failures.joinToString(" | ").ifBlank { "unknown error" })
+            onReply(finalReply.ifBlank { "Bhai, abhi reply nahi aa paya. Phir se bolo na?" })
         }.start()
     }
 

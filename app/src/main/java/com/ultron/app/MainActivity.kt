@@ -187,10 +187,12 @@ class MainActivity : AppCompatActivity() {
         }
         val title = TextView(this).apply {
             text = "ULTRON"
-            textSize = 28f
+            textSize = 21f
+            maxLines = 1
+            isSingleLine = true
             setTextColor(accent)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            letterSpacing = 0.18f
+            letterSpacing = 0.12f
             setShadowLayer(dp(14).toFloat(), 0f, 0f, Color.parseColor("#8000E5FF"))
         }
         val sub = TextView(this).apply {
@@ -364,11 +366,14 @@ class MainActivity : AppCompatActivity() {
         if (cmd.isEmpty()) return
         addUserMessage(cmd, fromVoice = false)
         inputBox.text.clear()
-        // Smart hybrid: action first, else friendly AI chat
+        // Smart hybrid: action first, else friendly AI chat on background thread
         router.handleUserMessage(cmd) { result ->
+            val reply = result.text.trim().ifBlank {
+                "Bhai, abhi reply nahi aa paya. Phir se bolo na?"
+            }
             runOnUiThread {
-                addAssistantMessage(result.text)
-                if (result.speak) speakReply(result.text)
+                addAssistantMessage(reply)
+                if (result.speak) speakReply(reply)
             }
         }
     }

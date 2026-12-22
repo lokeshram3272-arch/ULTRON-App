@@ -1,6 +1,7 @@
 package com.ultron.app
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -11,6 +12,13 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 
+/**
+ * Reliable Hindi/Hinglish TTS helper.
+ * - Always initialized with applicationContext
+ * - Falls back hi-IN -> en-IN -> Locale.US -> device default if voice data is missing
+ * - Uses AudioAttributes USAGE_ASSISTANT / CONTENT_TYPE_SPEECH (STREAM_MUSIC fallback)
+ * - Queues speak() calls made before onInit() and flushes them automatically on init
+ */
 object UltronTts {
 
     private const val TAG = "UltronTts"
@@ -29,6 +37,7 @@ object UltronTts {
     @Volatile private var initializing = false
     @Volatile private var speaking = false
     @Volatile private var listener: SpeakListener? = null
+    private var watchdog: Runnable? = null
 
     fun isSpeaking(): Boolean = speaking
 
@@ -47,12 +56,14 @@ object UltronTts {
 
     fun shutdown() {
         mainHandler.post {
+            cancelWatchdog()
             try { tts?.stop() } catch (_: Exception) {}
             try { tts?.shutdown() } catch (_: Exception) {}
             tts = null
             ready = false
             initializing = false
             speaking = false
+            listener = null
             queue.clear()
         }
     }
@@ -63,54 +74,61 @@ object UltronTts {
             doSpeak(engine, text, speakListener)
             return
         }
+        // Engine not initialized yet: queue and let onInit() flush automatically.
         queue.add(text to speakListener)
         if (initializing) return
         initializing = true
         try {
-            tts = TextToSpeech(appContext) { status ->
-                initializing = false
+            tts = TextToSpeech(appContext.applicationContext) { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     val e = tts
-                    if (e == null) {
+                    if (e != null) {
+                        configureEngine(e)
+                        ready = true
+                        drainQueue(e)
+                    } else {
+                        Log.e(TAG, "TTS engine null on init")
+                        ready = false
                         drainQueueError()
-                        return@TextToSpeech
                     }
-                    configureEngine(e)
-                    ready = true
-                    drainQueue(e)
                 } else {
                     Log.e(TAG, "TTS init failed: $status")
                     ready = false
                     drainQueueError()
                 }
+                initializing = false
             }
         } catch (e: Exception) {
+            Log.e(TAG, "TTS init exception: ${e.message}", e)
             initializing = false
             ready = false
-            Log.e(TAG, "TTS init exception: ${e.message}", e)
             drainQueueError()
         }
     }
 
     private fun configureEngine(engine: TextToSpeech) {
+        setBestAvailableLanguage(engine)
         try {
-            val hi = Locale("hi", "IN")
-            val result = engine.setLanguage(hi)
-            if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-                engine.language = Locale.ENGLISH
-            }
-        } catch (_: Exception) {
-            try { engine.language = Locale.getDefault() } catch (_: Exception) {}
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            engine.setAudioAttributes(attrs)
+        } catch (e: Exception) {
+            Log.w(TAG, "setAudioAttributes failed, falling back to STREAM_MUSIC: ${e.message}")
+            try { engine.setStreamType(TextToSpeech.STREAM_MUSIC) } catch (_: Exception) {}
         }
         try { engine.setSpeechRate(1.0f) } catch (_: Exception) {}
         try { engine.setPitch(1.02f) } catch (_: Exception) {}
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
+                cancelWatchdog()
                 speaking = true
                 val l = listener
                 mainHandler.post { l?.onStart() }
             }
             override fun onDone(utteranceId: String?) {
+                cancelWatchdog()
                 speaking = false
                 val l = listener
                 listener = null
@@ -118,12 +136,11 @@ object UltronTts {
             }
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
-                speaking = false
-                val l = listener
-                listener = null
-                mainHandler.post { l?.onError() }
+                onError(utteranceId, -1)
             }
             override fun onError(utteranceId: String?, errorCode: Int) {
+                Log.w(TAG, "Utterance error: $errorCode")
+                cancelWatchdog()
                 speaking = false
                 val l = listener
                 listener = null
@@ -132,12 +149,41 @@ object UltronTts {
         })
     }
 
+    private fun setBestAvailableLanguage(engine: TextToSpeech) {
+        val candidates = listOf(
+            Locale("hi", "IN"),
+            Locale("en", "IN"),
+            Locale.US,
+            Locale.getDefault()
+        )
+        for (locale in candidates) {
+            try {
+                val availability = engine.isLanguageAvailable(locale)
+                if (availability == TextToSpeech.LANG_AVAILABLE ||
+                    availability == TextToSpeech.LANG_COUNTRY_AVAILABLE ||
+                    availability == TextToSpeech.LANG_COUNTRY_VAR_AVAILABLE
+                ) {
+                    val result = engine.setLanguage(locale)
+                    if (result != TextToSpeech.LANG_MISSING_DATA &&
+                        result != TextToSpeech.LANG_NOT_SUPPORTED
+                    ) {
+                        Log.i(TAG, "TTS language set to $locale")
+                        return
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "TTS language $locale failed: ${e.message}")
+            }
+        }
+        // Last resort: let the engine keep its own default voice instead of staying silent.
+        Log.w(TAG, "No preferred TTS locale available; using engine default")
+    }
+
     private fun drainQueue(engine: TextToSpeech) {
-        // Speak only the latest queued text to keep responses snappy.
+        // Speak the latest queued text to keep responses snappy.
         var last: Pair<String, SpeakListener?>? = null
         while (true) {
             val item = queue.poll() ?: break
-            // notify skipped ones as done
             last?.second?.let { skipped -> mainHandler.post { skipped.onDone() } }
             last = item
         }
@@ -153,16 +199,35 @@ object UltronTts {
     }
 
     private fun doSpeak(engine: TextToSpeech, text: String, speakListener: SpeakListener?) {
+        cancelWatchdog()
         listener = speakListener
         try {
             val id = UUID.randomUUID().toString()
             val params = Bundle()
             engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, id)
+            // Some OEM TTS engines never fire onStart/onDone; release UI state after a safe max.
+            val expectedMs = (text.length * 90L + 4000L).coerceIn(5000L, 30000L)
+            val w = Runnable {
+                if (listener === speakListener) {
+                    Log.w(TAG, "TTS watchdog fired for utterance")
+                    speaking = false
+                    listener = null
+                    mainHandler.post { speakListener?.onDone() }
+                }
+            }
+            watchdog = w
+            mainHandler.postDelayed(w, expectedMs)
         } catch (e: Exception) {
             Log.e(TAG, "Speak failed: ${e.message}", e)
+            cancelWatchdog()
             speaking = false
             listener = null
             mainHandler.post { speakListener?.onError() }
         }
+    }
+
+    private fun cancelWatchdog() {
+        watchdog?.let { mainHandler.removeCallbacks(it) }
+        watchdog = null
     }
 }

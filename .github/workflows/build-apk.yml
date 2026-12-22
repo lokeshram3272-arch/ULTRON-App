@@ -26,12 +26,11 @@ jobs:
           gradle-version: '8.7'
 
       - name: Build debug APK
-        working-directory: UltronApp
         run: gradle assembleDebug --stacktrace
 
       - name: Upload Ultron APK
         uses: actions/upload-artifact@v4
         with:
           name: UltronApp-debug-apk
-          path: UltronApp/app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error

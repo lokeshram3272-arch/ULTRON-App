@@ -203,10 +203,13 @@ class MainActivity : AppCompatActivity() {
 
         val badges = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         micBadge = makeBadge("MIC"); voiceBadge = makeBadge("VOICE"); notifBadge = makeBadge("NL")
+        val keysBadge = makeBadge("⚙ KEY")
         micBadge.setOnClickListener { onMicBadgeTap() }
         voiceBadge.setOnClickListener { toggleListening() }
         notifBadge.setOnClickListener { openNotificationAccessSettings() }
-        badges.addView(micBadge); badges.addView(spaceW(6)); badges.addView(voiceBadge); badges.addView(spaceW(6)); badges.addView(notifBadge)
+        keysBadge.setOnClickListener { showApiKeysDialog() }
+        badges.addView(micBadge); badges.addView(spaceW(6)); badges.addView(voiceBadge)
+        badges.addView(spaceW(6)); badges.addView(notifBadge); badges.addView(spaceW(6)); badges.addView(keysBadge)
 
         row.addView(titleCol); row.addView(badges)
         return row
@@ -495,6 +498,92 @@ class MainActivity : AppCompatActivity() {
         }
         view.setTextColor(color)
         view.background = rounded(bg, dp(14).toFloat(), color, 1)
+    }
+
+    private fun showApiKeysDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(18), dp(20), dp(18))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            background = rounded(Color.parseColor("#0E1420"), dp(20).toFloat(), Color.parseColor("#1F6A86"), 1)
+        }
+        val title = TextView(this).apply {
+            text = "API KEYS"
+            textSize = 16f
+            setTextColor(accent)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            letterSpacing = 0.12f
+            setPadding(0, 0, 0, dp(6))
+        }
+        val help = TextView(this).apply {
+            text = "Paste all keys together (spaces, commas or new lines).\nGroq gsk_ • Grok xai- • Gemini AQ/AI • Mistral 32+ chars"
+            textSize = 11f
+            setTextColor(textMuted)
+            setPadding(0, 0, 0, dp(10))
+        }
+        val input = EditText(this).apply {
+            hint = "gsk_...  AQ...  xai-...  mistral..."
+            setHintTextColor(Color.parseColor("#6E7E92"))
+            setTextColor(textMain)
+            textSize = 13f
+            setBackgroundColor(Color.parseColor("#141A28"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            minLines = 4
+            maxLines = 8
+            gravity = Gravity.TOP
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        val status = TextView(this).apply {
+            text = Prefs.savedKeysSummary(this@MainActivity).toStatusLine()
+            textSize = 11f
+            setTextColor(Color.parseColor("#46E6A2"))
+            setPadding(dp(2), dp(4), dp(2), dp(10))
+        }
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        val cancel = TextView(this).apply {
+            text = "CANCEL"
+            textSize = 11f
+            setTextColor(textMuted)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        val save = TextView(this).apply {
+            text = "SAVE"
+            textSize = 12f
+            setTextColor(Color.BLACK)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            background = rounded(accent, dp(14).toFloat())
+        }
+        actions.addView(cancel)
+        actions.addView(save)
+
+        container.addView(title)
+        container.addView(help)
+        container.addView(input)
+        container.addView(status)
+        container.addView(actions)
+
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setView(container)
+            .setCancelable(true)
+            .create()
+        cancel.setOnClickListener { dialog.dismiss() }
+        save.setOnClickListener {
+            val summary = Prefs.parseAndSaveKeys(this@MainActivity, input.text.toString())
+            status.text = summary.toStatusLine()
+            addSystemMessage(summary.toStatusLine())
+            dialog.dismiss()
+        }
+        dialog.show()
     }
 
     private fun makeBadge(label: String): TextView = TextView(this).apply {

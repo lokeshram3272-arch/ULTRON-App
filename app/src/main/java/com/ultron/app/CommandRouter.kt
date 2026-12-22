@@ -37,7 +37,21 @@ You are a warm, friendly, caring personal AI companion speaking in natural Hindi
         fun onReply(text: String)
     }
 
-    fun processCommand(rawInput: String): String = route(rawInput).text
+    fun processCommand(rawInput: String): String {
+        val routed = route(rawInput)
+        if (!routed.isPending) return routed.text.ifBlank { "Bhai, kuch aur bolo na?" }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var reply = ""
+        fetchCompanionReply(rawInput.trim()) { text ->
+            reply = text
+            latch.countDown()
+        }
+        try {
+            latch.await(35, java.util.concurrent.TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+        }
+        return reply.ifBlank { "Bhai, upar Settings (Key) button mein apni API keys paste karke Save karo." }
+    }
 
     fun handleUserMessage(rawInput: String, onFinal: (RouteResult) -> Unit) {
         val routed = route(rawInput)
@@ -274,80 +288,137 @@ Commands:
 Aur normal baat bhi kar sakte ho, main friendly Hinglish me reply karungi.
 """.trimIndent()
 
-    private fun fetchCompanionReply(userText: String, onReply: (String) -> Unit) {
-        val geminiKey = Prefs.getApiKey(context)
-        val groqKey = Prefs.getGroqApiKey(context)
-        val prompt = "User said: $userText\nReply as the companion."
+    private data class Provider(
+        val name: String,
+        val key: String,
+        val endpoint: String,
+        val model: String,
+        val isGemini: Boolean = false
+    )
 
-        when {
-            geminiKey.isNotBlank() -> {
-                codingAgent.setApiKeyProvider { geminiKey }
-                Thread {
-                    val result = codingAgent.generate(
-                        CodingAgent.CodeRequest(
-                            prompt = prompt,
-                            systemHint = companionPrompt
-                        )
-                    )
-                    val text = result.getOrElse {
-                        "Arre, mujhe thoda network issue aa raha hai. Ek baar phir se bol do na?"
-                    }
-                    onReply(text.trim().ifBlank { "Main yahin hoon. Tum batao, kya chal raha hai?" })
-                }.start()
-            }
-            groqKey.isNotBlank() -> {
-                Thread {
-                    val text = chatWithGroq(groqKey, userText)
-                    onReply(text)
-                }.start()
-            }
-            else -> {
-                onReply("Main tumse baat karna chahti hoon, par AI chat key set nahi hai. Settings me Gemini ya Groq API key daal do, phir dil se baat karenge. 💙")
-            }
+    private fun activeProviders(): List<Provider> {
+        val list = mutableListOf<Provider>()
+        Prefs.getGroqApiKey(context).takeIf { it.isNotBlank() }?.let {
+            list.add(Provider("Groq", it, "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile"))
         }
+        Prefs.getApiKey(context).takeIf { it.isNotBlank() }?.let {
+            list.add(Provider("Gemini", it,
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=$it",
+                "gemini-2.0-flash", isGemini = true))
+        }
+        Prefs.getMistralApiKey(context).takeIf { it.isNotBlank() }?.let {
+            list.add(Provider("Mistral", it, "https://api.mistral.ai/v1/chat/completions", "mistral-small-latest"))
+        }
+        Prefs.getGrokApiKey(context).takeIf { it.isNotBlank() }?.let {
+            list.add(Provider("Grok", it, "https://api.x.ai/v1/chat/completions", "grok-beta"))
+        }
+        return list
     }
 
-    private fun chatWithGroq(apiKey: String, userText: String): String {
+    private fun fetchCompanionReply(userText: String, onReply: (String) -> Unit) {
+        val providers = activeProviders()
+        if (providers.isEmpty()) {
+            onReply("Bhai, upar Settings (Key) button mein apni API keys paste karke Save karo.")
+            return
+        }
+        Thread {
+            val failures = mutableListOf<String>()
+            var reply: String? = null
+            for (provider in providers) {
+                try {
+                    val result = callProvider(provider, userText)
+                    if (result.success && result.text != null) {
+                        reply = result.text
+                        break
+                    }
+                    failures.add("${provider.name}: ${result.error ?: "empty"}")
+                } catch (e: Exception) {
+                    val msg = e.message ?: "timeout/error"
+                    failures.add("${provider.name}: $msg")
+                }
+            }
+            val finalReply = reply?.trim()?.takeIf { it.isNotEmpty() }
+                ?: ("Keys fail ho gayi — " + failures.joinToString(" | "))
+            onReply(finalReply)
+        }.start()
+    }
+
+    private data class ProviderResult(val success: Boolean, val text: String? = null, val error: String? = null)
+
+    private fun callProvider(provider: Provider, userText: String): ProviderResult {
         return try {
-            val body = org.json.JSONObject().apply {
-                put("model", "llama-3.1-8b-instant")
-                put("messages", org.json.JSONArray().apply {
-                    put(org.json.JSONObject().apply {
-                        put("role", "system")
-                        put("content", companionPrompt)
+            val body = if (provider.isGemini) {
+                org.json.JSONObject().apply {
+                    put("systemInstruction", org.json.JSONObject().apply {
+                        put("parts", org.json.JSONArray().put(org.json.JSONObject().put("text", companionPrompt)))
                     })
-                    put(org.json.JSONObject().apply {
+                    put("contents", org.json.JSONArray().put(org.json.JSONObject().apply {
                         put("role", "user")
-                        put("content", userText)
+                        put("parts", org.json.JSONArray().put(org.json.JSONObject().put("text", userText)))
+                    }))
+                    put("generationConfig", org.json.JSONObject().apply {
+                        put("temperature", 0.8)
+                        put("maxOutputTokens", 180)
                     })
-                })
-                put("temperature", 0.8)
-                put("max_tokens", 180)
+                }
+            } else {
+                org.json.JSONObject().apply {
+                    put("model", provider.model)
+                    put("messages", org.json.JSONArray().apply {
+                        put(org.json.JSONObject().apply {
+                            put("role", "system")
+                            put("content", companionPrompt)
+                        })
+                        put(org.json.JSONObject().apply {
+                            put("role", "user")
+                            put("content", userText)
+                        })
+                    })
+                    put("temperature", 0.8)
+                    put("max_tokens", 180)
+                }
             }
-            val conn = (java.net.URL("https://api.groq.com/openai/v1/chat/completions").openConnection() as java.net.HttpURLConnection).apply {
+
+            val conn = (java.net.URL(provider.endpoint).openConnection() as java.net.HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 20000
-                readTimeout = 30000
+                connectTimeout = 15000
+                readTimeout = 20000
                 doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("Authorization", "Bearer $apiKey")
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                if (!provider.isGemini) setRequestProperty("Authorization", "Bearer ${provider.key}")
             }
-            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val raw = stream.bufferedReader().use { it.readText() }
-            conn.disconnect()
-            if (code !in 200..299) return "Mujhe thoda issue aa gaya, par main yahin hoon. Phir se try karo na?"
-            val root = org.json.JSONObject(raw)
-            root.optJSONArray("choices")
-                ?.optJSONObject(0)
-                ?.optJSONObject("message")
-                ?.optString("content")
-                ?.trim()
-                ?.ifBlank { "Main sun rahi hoon. Batao na." }
-                ?: "Main sun rahi hoon. Batao na."
-        } catch (_: Exception) {
-            "Network thoda slow lag raha hai. Tum phir se bolo, main sun rahi hoon."
+            try {
+                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val raw = stream.bufferedReader().use { it.readText() }
+                if (code !in 200..299) {
+                    return ProviderResult(false, error = "HTTP $code")
+                }
+                val text = if (provider.isGemini) {
+                    org.json.JSONObject(raw).optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                        ?.optJSONObject(0)
+                        ?.optString("text", "")
+                        ?.trim().orEmpty()
+                } else {
+                    org.json.JSONObject(raw).optJSONArray("choices")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("message")
+                        ?.optString("content", "")
+                        ?.trim().orEmpty()
+                }
+                if (text.isEmpty()) ProviderResult(false, error = "empty response")
+                else ProviderResult(true, text)
+            } finally {
+                conn.disconnect()
+            }
+        } catch (e: java.net.SocketTimeoutException) {
+            ProviderResult(false, error = "timeout")
+        } catch (e: Exception) {
+            ProviderResult(false, error = e.message ?: "network error")
         }
     }
 }

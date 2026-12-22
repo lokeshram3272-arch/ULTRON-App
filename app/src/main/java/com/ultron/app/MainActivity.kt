@@ -119,6 +119,8 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         router = CommandRouter(this)
+        // Pre-warm TTS immediately so the first voice reply starts with zero delay.
+        UltronTts.init(applicationContext)
         window.statusBarColor = bgColor
         window.navigationBarColor = bgColor
 
@@ -372,8 +374,9 @@ class MainActivity : AppCompatActivity() {
                 "Bhai, abhi reply nahi aa paya. Phir se bolo na?"
             }
             runOnUiThread {
-                addAssistantMessage(reply)
+                // Fire TTS first in the same UI block as the bubble update — no waiting for layout/scroll.
                 if (result.speak) speakReply(reply)
+                addAssistantMessage(reply)
             }
         }
     }

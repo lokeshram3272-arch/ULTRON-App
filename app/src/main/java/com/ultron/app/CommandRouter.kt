@@ -44,6 +44,7 @@ When the user asks to perform an action, reply with ONLY a JSON object (no markd
 - Open Settings/WiFi/Network: {"action":"settings","target":"wifi|bluetooth|network|main","reply":"..."}
 - Swipe/Scroll/Tap: {"action":"gesture","type":"scroll_down|scroll_up|swipe_left|swipe_right|tap|back|home","reply":"..."}
 - Coding/Website/App request: {"action":"code","prompt":"<user request>","reply":"..."}
+If the user is asking to play/search something on YouTube, extract ONLY the clean search query (e.g. `Tamil song`, NOT the whole sentence!) and return {"action":"youtube_search","query":"Tamil song","reply":"<short friendly Hindi/Hinglish reply>"}. If the user is complaining, scolding, or just chatting, DO NOT open YouTube — reply normally and politely in 1-2 short Hindi/Hinglish sentences.
 For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly Hindi/Hinglish sentences.
 """.trimIndent()
 
@@ -98,44 +99,21 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                 RouteResult(text, isAction = true)
             }
 
-            // 0) Natural Hindi/Hinglish media + YouTube intents (before generic app open)
-            cmd.contains("youtube") -> {
-                val q = extractYouTubeQuery(original)
-                if (q.isBlank()) {
-                    val r = appLauncher.openApp("YouTube")
-                    if (r.contains("nahi mila", ignoreCase = true)) {
-                        RouteResult(if (launchYouTubeSearch("")) "Lo, YouTube khol diya! 🎵" else "YouTube kholne me issue aaya.", isAction = true)
-                    } else RouteResult(friendlyOpenReply("YouTube", r), isAction = true)
-                } else {
-                    RouteResult(
-                        if (launchYouTubeSearch(q)) "Lo, YouTube par '$q' search kar diya! 🎵"
-                        else "YouTube kholne me issue aaya, thoda phir se try karo na.",
-                        isAction = true
-                    )
-                }
+            // 0) ONLY exact short YouTube/media commands. Conversational complaints/chats go to the AI brain.
+            isExactOpenYouTube(cmd) -> {
+                val r = appLauncher.openApp("YouTube")
+                if (r.contains("nahi mila", ignoreCase = true)) {
+                    RouteResult(if (launchYouTubeSearch("")) "Lo, YouTube khol diya! 🎵" else "YouTube kholne me issue aaya.", isAction = true)
+                } else RouteResult(friendlyOpenReply("YouTube", r), isAction = true)
             }
-            !cmd.contains("play store") && (
-                cmd.startsWith("play ") || cmd.contains(" song") || cmd.contains(" gaana") ||
-                    cmd.contains(" music") || cmd.contains(" video") || cmd.contains(" player") ||
-                    cmd.startsWith("search ")
-                ) -> {
+            isShortDirectYouTubeSearch(cmd) -> {
                 val q = extractYouTubeQuery(original)
-                if (q.isBlank()) RouteResult("Kya play ya search karun, batao na?", isAction = true)
-                else {
-                    // Use YouTube for songs/music/videos; general "search" also opens results.
-                    val isMedia = cmd.contains("song") || cmd.contains("gaana") || cmd.contains("music") ||
-                        cmd.contains("video") || cmd.contains("play ") || !cmd.startsWith("search ")
-                    if (isMedia) {
-                        RouteResult(
-                            if (launchYouTubeSearch(q)) "Lo, '$q' play/search kar diya! 🎵"
-                            else "Media kholne me issue aaya.",
-                            isAction = true
-                        )
-                    } else {
-                        val ok = launchWebSearch(q)
-                        RouteResult(if (ok) "Lo, '$q' ke results khol diye!" else "Search kholne me issue aaya.", isAction = true)
-                    }
-                }
+                if (q.isBlank()) RouteResult("YouTube par kya search karun, batao na?", isAction = true)
+                else RouteResult(
+                    if (launchYouTubeSearch(q)) "Lo, YouTube par '$q' search kar diya! 🎵"
+                    else "YouTube kholne me issue aaya, thoda phir se try karo na.",
+                    isAction = true
+                )
             }
 
             // Settings / WiFi / Network / Bluetooth
@@ -350,7 +328,8 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             "open", "launch", "start", "khol", "chalu", "torch", "flashlight", "brightness", "volume",
             "remember", "recall", "forget", "memory", "list apps", "all apps", "search file", "list files",
             "rename file", "alarm", "timer", "meeting", "generate image", "generate video", "edit media",
-            "last call", "last notification", "reply suggestion", "create website", "create python"
+            "last call", "last notification", "reply suggestion", "create website", "create python",
+            "code "
         )
         return actionHints.any { cmd.contains(it) }
     }
@@ -626,6 +605,36 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             .replace(Regex("(?i)\\b(khol do|kholo|khol|open|launch|start|chalu karo|chalao|karo)\\b"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
+
+    private fun isExactOpenYouTube(cmd: String): Boolean {
+        val c = cmd.trim()
+        val exact = setOf(
+            "open youtube", "launch youtube", "start youtube",
+            "youtube open", "youtube kholo", "youtube khol do", "youtube chalu karo",
+            "youtube app kholo", "youtube app khol do"
+        )
+        return c in exact
+    }
+
+    private fun isShortDirectYouTubeSearch(cmd: String): Boolean {
+        val c = cmd.trim()
+        if (isExactOpenYouTube(c)) return false
+        val words = c.split(Regex("\\s+")).filter { it.isNotBlank() }
+        // Keep local matching only for exact/very short commands (max 4 words) with explicit media intent.
+        if (words.size > 4) return false
+        val conversational = listOf(
+            "bola", "boli", "kya", "maine", "tera", "tere", "teri", "kyu", "kyun", "kyon",
+            "q", "na", "nahi", "mat", "galat", "kyunki", "jab", "phir", "fir", "lekin",
+            "but", "why", "you", "your", "scroll", "dabao", "dabaya", "kaise", "dikha"
+        )
+        if (words.any { it in conversational }) return false
+        val explicit = listOf("play", "search", "gaana", "gana", "song", "music", "video")
+        val hasExplicit = words.any { it in explicit }
+        if (!hasExplicit) return false
+        val hasYoutube = words.contains("youtube") || words.contains("yt")
+        // "play <song>" / "search <thing>" (short) or "play X on youtube" (short)
+        return hasExplicit && (!c.contains("youtube") || hasYoutube || c.startsWith("play ") || c.startsWith("search "))
+    }
 
     private fun cmdPercent(input: String): Int? {
         val digits = input.filter { it.isDigit() }

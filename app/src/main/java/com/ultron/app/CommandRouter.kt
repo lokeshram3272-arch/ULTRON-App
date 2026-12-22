@@ -1,6 +1,7 @@
 package com.ultron.app
 
 import android.content.Context
+import android.util.Log
 import java.util.Locale
 
 /**
@@ -293,29 +294,64 @@ Commands:
 Aur normal baat bhi kar sakte ho, main friendly Hinglish me reply karungi.
 """.trimIndent()
 
+    companion object {
+        private const val TAG = "UltronBrain"
+        // In-memory discovered model caches, keyed by API key.
+        private val groqModelCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+        private val geminiModelCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    }
+
     private data class Provider(
         val name: String,
         val key: String,
         val endpoint: String,
         val model: String,
-        val isGemini: Boolean = false
+        val isGemini: Boolean = false,
+        val silentOnQuota: Boolean = false
+    )
+
+    private data class HttpReply(val code: Int, val body: String)
+    private data class ProviderResult(
+        val success: Boolean,
+        val text: String? = null,
+        val error: String? = null
     )
 
     private fun activeProviders(): List<Provider> {
         val list = mutableListOf<Provider>()
-        Prefs.getGroqApiKey(context).takeIf { it.isNotBlank() }?.let {
-            list.add(Provider("Groq", it, "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile"))
+        Prefs.getGroqApiKey(context).takeIf { it.isNotBlank() }?.let { key ->
+            list.add(Provider(
+                name = "Groq",
+                key = key,
+                endpoint = "https://api.groq.com/openai/v1/chat/completions",
+                model = groqModelCache[key] ?: "llama-3.3-70b-versatile"
+            ))
         }
-        Prefs.getApiKey(context).takeIf { it.isNotBlank() }?.let {
-            list.add(Provider("Gemini", it,
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=$it",
-                "gemini-2.0-flash", isGemini = true))
+        Prefs.getApiKey(context).takeIf { it.isNotBlank() }?.let { key ->
+            list.add(Provider(
+                name = "Gemini",
+                key = key,
+                endpoint = "https://generativelanguage.googleapis.com/v1beta/models",
+                model = geminiModelCache[key] ?: "gemini-2.5-flash",
+                isGemini = true
+            ))
         }
-        Prefs.getMistralApiKey(context).takeIf { it.isNotBlank() }?.let {
-            list.add(Provider("Mistral", it, "https://api.mistral.ai/v1/chat/completions", "mistral-small-latest"))
+        Prefs.getMistralApiKey(context).takeIf { it.isNotBlank() }?.let { key ->
+            list.add(Provider(
+                name = "Mistral",
+                key = key,
+                endpoint = "https://api.mistral.ai/v1/chat/completions",
+                model = "mistral-small-latest",
+                silentOnQuota = true
+            ))
         }
-        Prefs.getGrokApiKey(context).takeIf { it.isNotBlank() }?.let {
-            list.add(Provider("Grok", it, "https://api.x.ai/v1/chat/completions", "grok-beta"))
+        Prefs.getGrokApiKey(context).takeIf { it.isNotBlank() }?.let { key ->
+            list.add(Provider(
+                name = "Grok",
+                key = key,
+                endpoint = "https://api.x.ai/v1/chat/completions",
+                model = "grok-beta"
+            ))
         }
         return list
     }
@@ -333,13 +369,18 @@ Aur normal baat bhi kar sakte ho, main friendly Hinglish me reply karungi.
             try {
                 for (provider in providers) {
                     try {
-                        val result = callProvider(provider, userText)
+                        val result = callProvider(provider, userText) { discovered ->
+                            if (provider.name == "Groq") groqModelCache[provider.key] = discovered
+                            else if (provider.name == "Gemini") geminiModelCache[provider.key] = discovered
+                        }
                         val text = result.text?.trim().orEmpty()
                         if (result.success && text.isNotEmpty()) {
                             reply = text
                             break
                         }
-                        failures.add("${provider.name}: ${result.error ?: "empty"}")
+                        val err = result.error ?: "empty"
+                        val quietSkip = provider.silentOnQuota && (err == "HTTP 402" || err == "HTTP 404")
+                        if (!quietSkip) failures.add("${provider.name}: $err")
                     } catch (e: Exception) {
                         failures.add("${provider.name}: ${e.message ?: "error"}")
                     }
@@ -348,87 +389,221 @@ Aur normal baat bhi kar sakte ho, main friendly Hinglish me reply karungi.
                 failures.add("Brain: ${e.message ?: "error"}")
             }
             val finalReply = reply?.trim()?.takeIf { it.isNotEmpty() }
-                ?: ("Keys fail ho gayi — " + failures.joinToString(" | ").ifBlank { "unknown error" })
+                ?: ("Keys fail ho gayi — " + failures.joinToString(" | ").ifBlank { "all providers unavailable" })
             onReply(finalReply.ifBlank { "Bhai, abhi reply nahi aa paya. Phir se bolo na?" })
         }.start()
     }
 
-    private data class ProviderResult(val success: Boolean, val text: String? = null, val error: String? = null)
-
-    private fun callProvider(provider: Provider, userText: String): ProviderResult {
+    private fun callProvider(
+        provider: Provider,
+        userText: String,
+        onModelDiscovered: (String) -> Unit
+    ): ProviderResult {
         return try {
-            val body = if (provider.isGemini) {
-                org.json.JSONObject().apply {
-                    put("systemInstruction", org.json.JSONObject().apply {
-                        put("parts", org.json.JSONArray().put(org.json.JSONObject().put("text", companionPrompt)))
-                    })
-                    put("contents", org.json.JSONArray().put(org.json.JSONObject().apply {
-                        put("role", "user")
-                        put("parts", org.json.JSONArray().put(org.json.JSONObject().put("text", userText)))
-                    }))
-                    put("generationConfig", org.json.JSONObject().apply {
-                        put("temperature", 0.8)
-                        put("maxOutputTokens", 180)
-                    })
-                }
-            } else {
-                org.json.JSONObject().apply {
-                    put("model", provider.model)
-                    put("messages", org.json.JSONArray().apply {
-                        put(org.json.JSONObject().apply {
-                            put("role", "system")
-                            put("content", companionPrompt)
-                        })
-                        put(org.json.JSONObject().apply {
-                            put("role", "user")
-                            put("content", userText)
-                        })
-                    })
-                    put("temperature", 0.8)
-                    put("max_tokens", 180)
-                }
-            }
+            var model = provider.model
+            var attempt = 0
+            while (attempt < 2) {
+                attempt++
+                val endpoint = if (provider.isGemini) {
+                    "${provider.endpoint}/$model:generateContent?key=${provider.key}"
+                } else provider.endpoint
 
-            val conn = (java.net.URL(provider.endpoint).openConnection() as java.net.HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 15000
-                readTimeout = 20000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                if (!provider.isGemini) setRequestProperty("Authorization", "Bearer ${provider.key}")
-            }
-            try {
-                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-                val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val raw = stream.bufferedReader().use { it.readText() }
-                if (code !in 200..299) {
-                    return ProviderResult(false, error = "HTTP $code")
+                val body = if (provider.isGemini) buildGeminiBody(userText) else buildOpenAiBody(model, userText)
+                val res = postJson(endpoint, body.toString(), provider.key, bearer = !provider.isGemini)
+
+                if (res.code !in 200..299) {
+                    // Auto-model discovery on HTTP 404 for Groq and Gemini.
+                    if (res.code == 404 && attempt == 1 &&
+                        (provider.name == "Groq" || provider.name == "Gemini")
+                    ) {
+                        val discovered = if (provider.name == "Groq") {
+                            discoverGroqModel(provider.key)
+                        } else {
+                            discoverGeminiModel(provider.key)
+                        }
+                        if (!discovered.isNullOrBlank() && discovered != model) {
+                            Log.i(TAG, "${provider.name} retrying with discovered model: $discovered")
+                            model = discovered
+                            onModelDiscovered(discovered)
+                            continue
+                        }
+                    }
+                    return ProviderResult(false, error = "HTTP ${res.code}")
                 }
-                val text = if (provider.isGemini) {
-                    org.json.JSONObject(raw).optJSONArray("candidates")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("content")
-                        ?.optJSONArray("parts")
-                        ?.optJSONObject(0)
-                        ?.optString("text", "")
-                        ?.trim().orEmpty()
+
+                val text = if (provider.isGemini) parseGeminiReply(res.body) else parseOpenAiReply(res.body)
+                return if (text.isEmpty()) {
+                    ProviderResult(false, error = "empty response")
                 } else {
-                    org.json.JSONObject(raw).optJSONArray("choices")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("message")
-                        ?.optString("content", "")
-                        ?.trim().orEmpty()
+                    ProviderResult(true, text)
                 }
-                if (text.isEmpty()) ProviderResult(false, error = "empty response")
-                else ProviderResult(true, text)
-            } finally {
-                conn.disconnect()
             }
+            ProviderResult(false, error = "HTTP 404 (no working model)")
         } catch (e: java.net.SocketTimeoutException) {
             ProviderResult(false, error = "timeout")
         } catch (e: Exception) {
             ProviderResult(false, error = e.message ?: "network error")
+        }
+    }
+
+    private fun buildGeminiBody(userText: String) = org.json.JSONObject().apply {
+        put("systemInstruction", org.json.JSONObject().apply {
+            put("parts", org.json.JSONArray().put(org.json.JSONObject().put("text", companionPrompt)))
+        })
+        put("contents", org.json.JSONArray().put(org.json.JSONObject().apply {
+            put("role", "user")
+            put("parts", org.json.JSONArray().put(org.json.JSONObject().put("text", userText)))
+        }))
+        put("generationConfig", org.json.JSONObject().apply {
+            put("temperature", 0.8)
+            put("maxOutputTokens", 180)
+        })
+    }
+
+    private fun buildOpenAiBody(model: String, userText: String) = org.json.JSONObject().apply {
+        put("model", model)
+        put("messages", org.json.JSONArray().apply {
+            put(org.json.JSONObject().apply {
+                put("role", "system")
+                put("content", companionPrompt)
+            })
+            put(org.json.JSONObject().apply {
+                put("role", "user")
+                put("content", userText)
+            })
+        })
+        put("temperature", 0.8)
+        put("max_tokens", 180)
+    }
+
+    private fun parseGeminiReply(raw: String): String =
+        org.json.JSONObject(raw).optJSONArray("candidates")
+            ?.optJSONObject(0)
+            ?.optJSONObject("content")
+            ?.optJSONArray("parts")
+            ?.optJSONObject(0)
+            ?.optString("text", "")
+            ?.trim().orEmpty()
+
+    private fun parseOpenAiReply(raw: String): String =
+        org.json.JSONObject(raw).optJSONArray("choices")
+            ?.optJSONObject(0)
+            ?.optJSONObject("message")
+            ?.optString("content", "")
+            ?.trim().orEmpty()
+
+    private fun postJson(endpoint: String, json: String, apiKey: String, bearer: Boolean): HttpReply {
+        val conn = (java.net.URL(endpoint).openConnection() as java.net.HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 15000
+            readTimeout = 20000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            if (bearer) setRequestProperty("Authorization", "Bearer $apiKey")
+        }
+        try {
+            conn.outputStream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+            return readReply(conn)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun getJson(endpoint: String, apiKey: String, bearer: Boolean): HttpReply {
+        val conn = (java.net.URL(endpoint).openConnection() as java.net.HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 12000
+            readTimeout = 15000
+            if (bearer) setRequestProperty("Authorization", "Bearer $apiKey")
+        }
+        try {
+            return readReply(conn)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun readReply(conn: java.net.HttpURLConnection): HttpReply {
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val raw = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        return HttpReply(code, raw)
+    }
+
+    private fun discoverGroqModel(apiKey: String): String? {
+        return try {
+            val res = getJson("https://api.groq.com/openai/v1/models", apiKey, bearer = true)
+            if (res.code !in 200..299) return null
+            val arr = org.json.JSONObject(res.body).optJSONArray("data") ?: return null
+            val excluded = listOf("whisper", "tts", "guard", "embedding", "playai")
+            val preferred = listOf("llama", "qwen", "gemma", "mixtral")
+            var firstChatModel: String? = null
+            var preferredModel: String? = null
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.has("active") && !obj.optBoolean("active", true)) continue
+                val id = obj.optString("id", "").trim()
+                if (id.isEmpty()) continue
+                val low = id.lowercase(Locale.ROOT)
+                if (excluded.any { low.contains(it) }) continue
+                if (firstChatModel == null) firstChatModel = id
+                if (preferred.any { low.contains(it) }) {
+                    preferredModel = id
+                    break
+                }
+            }
+            val found = preferredModel ?: firstChatModel
+            Log.i(TAG, "Groq model discovered: $found")
+            found
+        } catch (e: Exception) {
+            Log.w(TAG, "Groq model discovery failed: ${e.message}")
+            null
+        }
+    }
+
+    private fun discoverGeminiModel(apiKey: String): String? {
+        return try {
+            val res = getJson(
+                "https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey",
+                apiKey,
+                bearer = false
+            )
+            if (res.code !in 200..299) return null
+            val arr = org.json.JSONObject(res.body).optJSONArray("models") ?: return null
+            val excluded = listOf("embedding", "tts", "imagen", "veo", "image")
+            var bestName: String? = null
+            var bestScore = Int.MIN_VALUE
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val methods = obj.optJSONArray("supportedGenerationMethods") ?: continue
+                var supports = false
+                for (m in 0 until methods.length()) {
+                    if (methods.optString(m) == "generateContent") {
+                        supports = true
+                        break
+                    }
+                }
+                if (!supports) continue
+                val id = obj.optString("name", "").trim().removePrefix("models/")
+                if (id.isEmpty()) continue
+                val low = id.lowercase(Locale.ROOT)
+                if (excluded.any { low.contains(it) }) continue
+                var score = 0
+                if (low.contains("flash")) score += 60
+                if (low.contains("2.5")) score += 30
+                else if (low.contains("2.0")) score += 15
+                if (low.contains("preview")) score -= 10
+                if (low.contains("pro")) score += 5
+                if (score > bestScore) {
+                    bestScore = score
+                    bestName = id
+                }
+            }
+            Log.i(TAG, "Gemini model discovered: $bestName")
+            bestName
+        } catch (e: Exception) {
+            Log.w(TAG, "Gemini model discovery failed: ${e.message}")
+            null
         }
     }
 }

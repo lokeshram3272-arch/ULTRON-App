@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.util.Log
 import java.util.Locale
 import java.util.UUID
@@ -108,20 +109,19 @@ object UltronTts {
     }
 
     private fun configureEngine(engine: TextToSpeech) {
-        setBestAvailableLanguage(engine)
+        setBestAvailableVoice(engine)
         try {
-            val builder = AudioAttributes.Builder()
+            val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_ASSISTANT)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-            try {
-                builder.setLegacyStreamType(AudioManager.STREAM_MUSIC)
-            } catch (_: Exception) {}
-            engine.setAudioAttributes(builder.build())
+                .setLegacyStreamType(AudioManager.STREAM_MUSIC)
+                .build()
+            engine.setAudioAttributes(attrs)
         } catch (e: Exception) {
             Log.w(TAG, "setAudioAttributes failed: ${e.message}")
         }
-        try { engine.setSpeechRate(1.0f) } catch (_: Exception) {}
-        try { engine.setPitch(1.02f) } catch (_: Exception) {}
+        try { engine.setSpeechRate(0.96f) } catch (_: Exception) {}
+        try { engine.setPitch(1.04f) } catch (_: Exception) {}
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
                 cancelWatchdog()
@@ -151,14 +151,47 @@ object UltronTts {
         })
     }
 
-    private fun setBestAvailableLanguage(engine: TextToSpeech) {
-        val candidates = listOf(
-            Locale("hi", "IN"),
-            Locale("en", "IN"),
-            Locale.US,
+    private fun setBestAvailableVoice(engine: TextToSpeech) {
+        val voices: List<Voice> = try {
+            engine.voices?.toList().orEmpty()
+        } catch (e: Exception) {
+            Log.w(TAG, "engine.voices unavailable: ${e.message}")
+            emptyList()
+        }
+        val hiVoices = voices.filter { it.locale.language.equals("hi", ignoreCase = true) }
+        val enInVoices = voices.filter {
+            it.locale.language.equals("en", ignoreCase = true) &&
+                it.locale.country.equals("IN", ignoreCase = true)
+        }
+        val usVoices = voices.filter {
+            it.locale.language.equals("en", ignoreCase = true) &&
+                it.locale.country.equals("US", ignoreCase = true)
+        }
+        val bestHi = hiVoices.maxByOrNull { voiceScore(it, "hi", "IN") }
+        val bestEnIn = enInVoices.maxByOrNull { voiceScore(it, "en", "IN") }
+        val bestUs = usVoices.maxByOrNull { voiceScore(it, "en", "US") }
+
+        // Priority: best hi-IN voice -> best en-IN voice -> hi-IN default -> Locale.US -> device default.
+        val chosen: Voice? = bestHi ?: bestEnIn ?: bestUs
+        if (chosen != null) {
+            try {
+                val result = engine.setVoice(chosen)
+                if (result == TextToSpeech.SUCCESS) {
+                    Log.i(TAG, "TTS voice: ${chosen.name} (${chosen.locale}, q=${chosen.quality}, net=${chosen.isNetworkConnectionRequired})")
+                    return
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "setVoice failed: ${e.message}")
+            }
+        }
+
+        val locales = listOfNotNull(
+            bestHi?.locale ?: Locale("hi", "IN"),
+            bestEnIn?.locale ?: Locale("en", "IN"),
+            bestUs?.locale ?: Locale.US,
             Locale.getDefault()
         )
-        for (locale in candidates) {
+        for (locale in locales) {
             try {
                 val availability = engine.isLanguageAvailable(locale)
                 if (availability == TextToSpeech.LANG_AVAILABLE ||
@@ -177,8 +210,18 @@ object UltronTts {
                 Log.w(TAG, "TTS language $locale failed: ${e.message}")
             }
         }
-        // Last resort: let the engine keep its own default voice instead of staying silent.
-        Log.w(TAG, "No preferred TTS locale available; using engine default")
+        Log.w(TAG, "No preferred TTS voice available; using engine default")
+    }
+
+    private fun voiceScore(voice: Voice, language: String, country: String): Int {
+        var score = 0
+        if (voice.locale.language.equals(language, ignoreCase = true)) score += 200
+        if (voice.locale.country.equals(country, ignoreCase = true)) score += 40
+        if (voice.quality >= Voice.QUALITY_HIGH) score += 100
+        else if (voice.quality >= Voice.QUALITY_MEDIUM) score += 40
+        if (!voice.isNetworkConnectionRequired) score += 50
+        else if (voice.quality >= Voice.QUALITY_HIGH) score += 25 // Google network high-quality voice if online
+        return score
     }
 
     private fun drainQueue(engine: TextToSpeech) {

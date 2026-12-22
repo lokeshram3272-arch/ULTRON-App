@@ -69,11 +69,12 @@ class UltronVoiceService : Service() {
     private val channelConfig = AudioFormat.CHANNEL_IN_MONO
     private val audioFormat = AudioFormat.ENCODING_PCM_16BIT
     private val silenceMs = 1100L
-    private val minSpeechMs = 200L
-    private val maxUtteranceMs = 6000L // safe cap: always flush audio even in continuous noise
-    private val maxIdleBeforeForcedCaptureMs = 4500L // if VAD never triggers, still send audio to Whisper
-    private val vadThreshold = 220 // lowered RMS threshold for low-gain phone mics
-    private val minPcmBytes = 1600 // >= 50ms of 16kHz 16-bit mono PCM
+    private val minSpeechMs = 400L
+    private val minVoicedMs = 400L // sustained speech required before sending to Whisper
+    private val maxUtteranceMs = 6000L // safe cap: always flush audio
+    private val ttsCooldownMs = 450L // ignore mic briefly after TTS ends to avoid echo loop
+    private val vadThreshold = 850 // raised: ignore light fan/room noise, but still catch speech
+    private val minPcmBytes = 3200 // >= 100ms of 16kHz 16-bit mono PCM
 
     private var audioThread: Thread? = null
     private var recorder: AudioRecord? = null
@@ -226,10 +227,10 @@ class UltronVoiceService : Service() {
         val shorts = ShortArray(bufferSize / 2)
         val speechBuffer = ByteArrayOutputStream()
         var speaking = false
-        var forcedCapture = false
         var speechStartMs = 0L
         var lastVoiceMs = 0L
-        var idleSinceMs = System.currentTimeMillis()
+        var voicedMs = 0L
+        var lastTtsSpeakingMs = 0L
 
         try {
             localRecorder.startRecording()
@@ -237,15 +238,20 @@ class UltronVoiceService : Service() {
             broadcastState(listening = true, status = "Listening...", heard = "")
 
             while (shouldListen.get() && !isManuallyStopped && !isMuted) {
-                // Don't let TTS output feed back into the mic and trigger a new command.
+                val now = System.currentTimeMillis()
+                // Don't let TTS output feed back into the mic and trigger a self-reply loop.
                 if (UltronTts.isSpeaking()) {
+                    lastTtsSpeakingMs = now
                     if (speaking || speechBuffer.size() > 0) {
                         speechBuffer.reset()
                         speaking = false
-                        forcedCapture = false
+                        voicedMs = 0L
                     }
-                    idleSinceMs = System.currentTimeMillis()
                     Thread.sleep(40)
+                    continue
+                }
+                if (lastTtsSpeakingMs != 0L && now - lastTtsSpeakingMs < ttsCooldownMs) {
+                    Thread.sleep(30)
                     continue
                 }
 
@@ -261,49 +267,43 @@ class UltronVoiceService : Service() {
                 }
 
                 val level = rms(shorts, read)
-                val now = System.currentTimeMillis()
+                val nowFrame = System.currentTimeMillis()
+                val frameMs = ((read * 1000L) / sampleRate).coerceAtLeast(10L)
 
                 if (!speaking) {
                     if (level >= vadThreshold) {
                         speaking = true
-                        forcedCapture = false
-                        speechStartMs = now
-                        lastVoiceMs = now
+                        speechStartMs = nowFrame
+                        lastVoiceMs = nowFrame
+                        voicedMs = frameMs
                         speechBuffer.reset()
                         appendPcm16Le(speechBuffer, shorts, read)
                         Log.d(TAG, "VAD speech start rms=$level")
                         broadcastState(listening = true, status = "Hearing...", heard = "")
-                    } else if (now - idleSinceMs >= maxIdleBeforeForcedCaptureMs) {
-                        // Low mic gain or constant noise: force a timed capture so audio still reaches Whisper.
-                        speaking = true
-                        forcedCapture = true
-                        speechStartMs = now
-                        lastVoiceMs = now
-                        speechBuffer.reset()
-                        appendPcm16Le(speechBuffer, shorts, read)
-                        Log.i(TAG, "Forced capture after ${now - idleSinceMs}ms idle (rms=$level)")
-                        broadcastState(listening = true, status = "Hearing...", heard = "")
                     }
                 } else {
                     appendPcm16Le(speechBuffer, shorts, read)
-                    if (level >= vadThreshold) lastVoiceMs = now
-                    val silenceElapsed = now - lastVoiceMs
-                    val speechElapsed = now - speechStartMs
-                    val reachedSilence = !forcedCapture && silenceElapsed >= silenceMs
+                    if (level >= vadThreshold) {
+                        lastVoiceMs = nowFrame
+                        voicedMs += frameMs
+                    }
+                    val silenceElapsed = nowFrame - lastVoiceMs
+                    val speechElapsed = nowFrame - speechStartMs
+                    val reachedSilence = silenceElapsed >= silenceMs
                     val reachedMax = speechElapsed >= maxUtteranceMs
 
                     if (reachedSilence || reachedMax) {
                         val utteranceMs = speechElapsed
                         val pcm = speechBuffer.toByteArray()
+                        val voiced = voicedMs
                         speechBuffer.reset()
                         speaking = false
-                        forcedCapture = false
-                        idleSinceMs = now
-                        Log.i(TAG, "Utterance ready: ${utteranceMs}ms, ${pcm.size} bytes, silence=$reachedSilence max=$reachedMax")
-                        if (utteranceMs >= minSpeechMs && pcm.size >= minPcmBytes) {
+                        voicedMs = 0L
+                        Log.i(TAG, "Utterance ready: ${utteranceMs}ms voiced=${voiced}ms ${pcm.size} bytes silence=$reachedSilence max=$reachedMax")
+                        if (utteranceMs >= minSpeechMs && voiced >= minVoicedMs && pcm.size >= minPcmBytes) {
                             handleUtterance(pcm)
                         } else {
-                            Log.d(TAG, "Utterance too short; keep listening")
+                            Log.d(TAG, "Discarded noise/short utterance (voiced=${voiced}ms, rmsLast=$level)")
                             broadcastState(listening = shouldListen.get(), status = "Listening...", heard = "")
                         }
                     }
@@ -360,6 +360,12 @@ class UltronVoiceService : Service() {
                 Log.w(TAG, msg)
                 broadcastHeard(msg)
                 broadcastState(listening = shouldListen.get(), status = msg, heard = "")
+                updateNotification("Sun raha hoon...")
+                return
+            }
+            if (isLikelyNoiseTranscript(text)) {
+                Log.i(TAG, "Ignored Whisper noise/hallucination: '$text'")
+                broadcastState(listening = shouldListen.get(), status = "Listening...", heard = "")
                 updateNotification("Sun raha hoon...")
                 return
             }
@@ -543,6 +549,25 @@ class UltronVoiceService : Service() {
     }
 
     /** Verifies RIFF/WAVE header, 16kHz mono 16-bit PCM, and exact data length before upload. */
+    private fun isLikelyNoiseTranscript(text: String): Boolean {
+        val clean = text.trim().trim('.', '!', '?', ',', '"', '\'', '…', '。')
+        if (clean.isEmpty()) return true
+        val lower = clean.lowercase().replace(Regex("\\s+"), " ")
+        val hallucinations = setOf(
+            "you", "you.", "thank you", "thank you.", "thanks", "thanks.", "thanks for watching",
+            "thanks for watching.", "thank you for watching", "thank you for watching.",
+            "bye", "bye.", "okay", "ok", "hmm", "uh", "um", "ah", "huh",
+            "kia", "kya", "hi", "hello",
+            "subtitles", "subtitle", "subtitles by", "music", "[music]", "(music)",
+            "silence", "background noise"
+        )
+        if (lower in hallucinations) return true
+        if (clean.length <= 2) return true
+        // punctuation-only / no letters or digits
+        if (!clean.any { it.isLetterOrDigit() }) return true
+        return false
+    }
+
     private fun validateWavFile(file: File, expectedPcmBytes: Int): Boolean {
         if (expectedPcmBytes <= 0 || expectedPcmBytes % 2 != 0) return false
         if (file.length() != 44L + expectedPcmBytes) return false

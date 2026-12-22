@@ -110,14 +110,15 @@ object UltronTts {
     private fun configureEngine(engine: TextToSpeech) {
         setBestAvailableLanguage(engine)
         try {
-            val attrs = AudioAttributes.Builder()
+            val builder = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_ASSISTANT)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                .build()
-            engine.setAudioAttributes(attrs)
+            try {
+                builder.setLegacyStreamType(AudioManager.STREAM_MUSIC)
+            } catch (_: Exception) {}
+            engine.setAudioAttributes(builder.build())
         } catch (e: Exception) {
-            Log.w(TAG, "setAudioAttributes failed, falling back to STREAM_MUSIC: ${e.message}")
-            try { engine.setLegacyStreamType(AudioManager.STREAM_MUSIC) } catch (_: Exception) {}
+            Log.w(TAG, "setAudioAttributes failed: ${e.message}")
         }
         try { engine.setSpeechRate(1.0f) } catch (_: Exception) {}
         try { engine.setPitch(1.02f) } catch (_: Exception) {}

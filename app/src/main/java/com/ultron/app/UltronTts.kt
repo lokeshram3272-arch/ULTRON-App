@@ -218,7 +218,7 @@ object UltronTts {
         if (voice.locale.language.equals(language, ignoreCase = true)) score += 200
         if (voice.locale.country.equals(country, ignoreCase = true)) score += 40
         if (voice.quality >= Voice.QUALITY_HIGH) score += 100
-        else if (voice.quality >= Voice.QUALITY_MEDIUM) score += 40
+        else if (voice.quality >= Voice.QUALITY_NORMAL) score += 40
         if (!voice.isNetworkConnectionRequired) score += 50
         else if (voice.quality >= Voice.QUALITY_HIGH) score += 25 // Google network high-quality voice if online
         return score

@@ -134,10 +134,8 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                 )
             }
 
-            // Accessibility gestures: scroll / swipe / back / home
-            cmd.contains("scroll") || cmd.contains("swipe") || cmd == "back" ||
-                cmd.startsWith("go back") || cmd.endsWith(" back") || cmd == "home" ||
-                cmd.startsWith("go home") || cmd.endsWith(" home") || cmd.contains("home button") -> {
+            // Accessibility gestures: scroll / swipe / tap / click / back / home
+            isGestureCommand(cmd) -> {
                 val gestureType = inferGestureType(cmd)
                 RouteResult(executeGesture(org.json.JSONObject().put("type", gestureType), ""), isAction = true)
             }
@@ -520,19 +518,32 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
         }
     }
 
+    private fun isGestureCommand(cmd: String): Boolean {
+        if (cmd.contains("scroll") || cmd.contains("swipe")) return true
+        if (Regex("\\b(tap|click|dabao|dabaya|daba)\\b").containsMatchIn(cmd)) return true
+        if (cmd in listOf("back", "go back", "press back", "back button") ||
+            cmd.startsWith("go back ") || cmd.endsWith(" back")) return true
+        if (cmd in listOf("home", "go home", "press home", "home button") ||
+            cmd.startsWith("go home ") || cmd.endsWith(" home")) return true
+        return false
+    }
+
     private fun inferGestureType(cmd: String): String = when {
-        cmd.contains("scroll") && (cmd.contains("up") || cmd.contains("upar") || cmd.contains("oopar")) -> "scroll_up"
-        cmd.contains("swipe") && (cmd.contains("left") || cmd.contains("baaye") || cmd.contains("baye")) -> "swipe_left"
-        cmd.contains("swipe") && (cmd.contains("right") || cmd.contains("daaye") || cmd.contains("daye")) -> "swipe_right"
-        cmd.contains("swipe") || cmd.contains("scroll") -> "scroll_down"
-        cmd == "back" || cmd.contains("back") -> "back"
+        cmd.contains("scroll") && listOf("up", "upar", "oopar", "upper", "top").any { cmd.contains(it) } -> "scroll_up"
+        (cmd.contains("swipe") || cmd.contains("scroll")) &&
+            listOf("left", "baaye", "baye", "baa").any { cmd.contains(it) } -> "swipe_left"
+        (cmd.contains("swipe") || cmd.contains("scroll")) &&
+            listOf("right", "daaye", "daye", "daa").any { cmd.contains(it) } -> "swipe_right"
+        cmd.contains("scroll") || cmd.contains("swipe") -> "scroll_down"
+        cmd.contains("back") -> "back"
         cmd.contains("home") -> "home"
+        cmd.contains("tap") || cmd.contains("click") || cmd.contains("dabao") || cmd.contains("dabaya") -> "tap"
         else -> "tap"
     }
 
     private fun executeGesture(obj: org.json.JSONObject, friendly: String): String {
         val svc = UltronAccessibilityService.instance
-        if (svc == null || !UltronAccessibilityService.isEnabled()) {
+        if (svc == null || !UltronAccessibilityService.isEnabled(context)) {
             try {
                 context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -540,30 +551,39 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             } catch (e: Exception) {
                 Log.w(TAG, "Accessibility settings launch failed: ${e.message}")
             }
-            return "Accessibility on nahi hai. Maine Accessibility Settings khol di, 'Ultron Android Automation' enable kar do, phir main scroll/swipe kar dunga."
+            return "Accessibility OFF hai. Settings me 'Ultron Android Automation' ON karo, phir main scroll/tap/swipe kar dunga."
         }
         val type = obj.optString("type", "scroll_down").lowercase(Locale.ROOT)
         val w = svc.screenWidth()
         val h = svc.screenHeight()
+        val cx = (w * 0.5f).toInt()
+        val cy = (h * 0.5f).toInt()
         val ok = try {
             when {
                 type.contains("scroll_up") -> svc.doScroll("up")
                 type.contains("scroll_down") -> svc.doScroll("down")
-                type.contains("swipe_left") -> svc.doSwipe((w * 0.8f).toInt(), (h * 0.5f).toInt(), (w * 0.2f).toInt(), (h * 0.5f).toInt())
-                type.contains("swipe_right") -> svc.doSwipe((w * 0.2f).toInt(), (h * 0.5f).toInt(), (w * 0.8f).toInt(), (h * 0.5f).toInt())
+                type.contains("swipe_left") -> svc.doSwipe((w * 0.8f).toInt(), cy, (w * 0.2f).toInt(), cy)
+                type.contains("swipe_right") -> svc.doSwipe((w * 0.2f).toInt(), cy, (w * 0.8f).toInt(), cy)
+                type.contains("swipe_up") -> svc.doSwipe(cx, (h * 0.75f).toInt(), cx, (h * 0.25f).toInt())
+                type.contains("swipe_down") -> svc.doSwipe(cx, (h * 0.25f).toInt(), cx, (h * 0.75f).toInt())
                 type.contains("scroll") -> svc.doScroll("down")
-                type.contains("swipe") -> svc.doScroll("down")
                 type.contains("back") -> svc.doBack()
                 type.contains("home") -> svc.doHome()
-                type.contains("tap") -> svc.doTap(w / 2, h / 2)
+                type.contains("tap") || type.contains("click") -> svc.doTap(cx, cy)
                 else -> svc.doScroll("down")
             }
         } catch (e: Exception) {
             Log.w(TAG, "Gesture $type failed: ${e.message}")
             false
         }
-        return if (ok) friendly.ifBlank { "Ho gaya, $type kar diya." }
-        else "Gesture nahi ho paya, ek baar phir bolo na."
+        return if (ok) friendly.ifBlank {
+            when {
+                type.contains("back") -> "Back kar diya."
+                type.contains("home") -> "Home par le gaya."
+                type.contains("tap") || type.contains("click") -> "Tap kar diya."
+                else -> "Ho gaya, $type kar diya."
+            }
+        } else "Gesture nahi ho paya, ek baar phir bolo na."
     }
 
     private fun executeCode(obj: org.json.JSONObject, userText: String, friendly: String): String {
@@ -699,7 +719,7 @@ Aur normal baat bhi kar sakte ho, main friendly Hinglish me reply karungi.
 
     private fun activeProviders(): List<Provider> {
         val list = mutableListOf<Provider>()
-        Prefs.getGroqApiKey(context).takeIf { it.isNotBlank() }?.let { key ->
+        ApiKeys.getGroqKey(context).takeIf { it.isNotBlank() }?.let { key ->
             list.add(Provider(
                 name = "Groq",
                 key = key,

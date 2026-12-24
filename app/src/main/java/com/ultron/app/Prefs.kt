@@ -3,11 +3,7 @@ package com.ultron.app
 import android.content.Context
 
 object Prefs {
-    private const val FILE = "ultron_prefs"
-    private const val KEY_API = "gemini_api_key"
-    private const val KEY_GROQ_API = "groq_api_key"
-    private const val KEY_GROK_API = "grok_api_key"
-    private const val KEY_MISTRAL_API = "mistral_api_key"
+    private const val FILE = ApiKeys.FILE
     private const val KEY_VOICE_FEMALE = "voice_female"
     private const val KEY_MEMORY = "ultron_memory"
     private const val KEY_MODE = "ultron_mode"
@@ -15,36 +11,24 @@ object Prefs {
     private fun prefs(context: Context) =
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
-    fun getApiKey(context: Context): String =
-        prefs(context).getString(KEY_API, "")?.trim().orEmpty()
+    fun getApiKey(context: Context): String = ApiKeys.getGeminiKey(context)
 
-    fun setApiKey(context: Context, value: String) {
-        prefs(context).edit().putString(KEY_API, value.trim()).apply()
-    }
+    fun setApiKey(context: Context, value: String) = ApiKeys.setGeminiKey(context, value)
 
     /** Alias used by smart parser. */
-    fun setGeminiKey(context: Context, value: String) = setApiKey(context, value)
+    fun setGeminiKey(context: Context, value: String) = ApiKeys.setGeminiKey(context, value)
 
-    fun getGroqApiKey(context: Context): String =
-        prefs(context).getString(KEY_GROQ_API, "")?.trim().orEmpty()
+    fun getGroqApiKey(context: Context): String = ApiKeys.getGroqKey(context)
 
-    fun setGroqApiKey(context: Context, value: String) {
-        prefs(context).edit().putString(KEY_GROQ_API, value.trim()).apply()
-    }
+    fun setGroqApiKey(context: Context, value: String) = ApiKeys.setGroqKey(context, value)
 
-    fun getGrokApiKey(context: Context): String =
-        prefs(context).getString(KEY_GROK_API, "")?.trim().orEmpty()
+    fun getGrokApiKey(context: Context): String = ApiKeys.getGrokKey(context)
 
-    fun setGrokApiKey(context: Context, value: String) {
-        prefs(context).edit().putString(KEY_GROK_API, value.trim()).apply()
-    }
+    fun setGrokApiKey(context: Context, value: String) = ApiKeys.setGrokKey(context, value)
 
-    fun getMistralApiKey(context: Context): String =
-        prefs(context).getString(KEY_MISTRAL_API, "")?.trim().orEmpty()
+    fun getMistralApiKey(context: Context): String = ApiKeys.getMistralKey(context)
 
-    fun setMistralApiKey(context: Context, value: String) {
-        prefs(context).edit().putString(KEY_MISTRAL_API, value.trim()).apply()
-    }
+    fun setMistralApiKey(context: Context, value: String) = ApiKeys.setMistralKey(context, value)
 
     fun isFemaleVoice(context: Context): Boolean =
         prefs(context).getBoolean(KEY_VOICE_FEMALE, false)

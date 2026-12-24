@@ -3,10 +3,12 @@ package com.ultron.app
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
+import android.content.Context
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.util.Locale
@@ -30,6 +32,23 @@ class UltronAccessibilityService : AccessibilityService() {
     companion object {
         @Volatile var instance: UltronAccessibilityService? = null
         fun isEnabled(): Boolean = instance != null
+
+        /** True when Accessibility permission is ON, even if the service hasn't connected yet. */
+        fun isEnabled(context: Context): Boolean {
+            if (instance != null) return true
+            return try {
+                val enabled = Settings.Secure.getString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                ).orEmpty()
+                enabled.split(':').any {
+                    it.contains(context.packageName, ignoreCase = true) &&
+                        it.contains(UltronAccessibilityService::class.java.simpleName, ignoreCase = true)
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
 
         private val BLOCKED_KEYWORDS = listOf(
             "bank", "upi", "paytm", "phonepe", "gpay", "bhim", "paypal",

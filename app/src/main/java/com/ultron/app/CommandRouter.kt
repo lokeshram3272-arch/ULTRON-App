@@ -3,12 +3,17 @@ package com.ultron.app
 import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * Central router connecting all Ultron modules.
@@ -44,7 +49,8 @@ When the user asks to perform an action, reply with ONLY a JSON object (no markd
 - Toggle torch/flashlight: {"action":"torch","state":"on|off","reply":"..."}
 - Volume/Brightness: {"action":"volume|brightness","value":<0-100>,"reply":"..."}
 - Open Settings/WiFi/Network: {"action":"settings","target":"wifi|bluetooth|network|main","reply":"..."}
-- Swipe/Scroll/Tap: {"action":"gesture","type":"scroll_down|scroll_up|swipe_left|swipe_right|tap|back|home","reply":"..."}
+- Swipe/Scroll/Tap/Screenshot/Lock: {"action":"gesture","type":"scroll_down|scroll_up|swipe_left|swipe_right|tap|back|home|screenshot|lock_screen","reply":"..."}
+- Battery/Time/Date: {"action":"system_info","type":"battery|time|date","reply":"..."}
 - Coding/Website/App request: {"action":"code","prompt":"<user request>","reply":"..."}
 If the user is asking to play/search something on YouTube, extract ONLY the clean search query (e.g. `Tamil song`, NOT the whole sentence!) and return {"action":"youtube_search","query":"Tamil song","reply":"<short friendly Hindi/Hinglish reply>"}. If the user is complaining, scolding, or just chatting, DO NOT open YouTube — reply normally and politely in 1-2 short Hindi/Hinglish sentences.
 For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly Hindi/Hinglish sentences.
@@ -118,6 +124,13 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                 )
             }
 
+            // Feature #1: volume / brightness / instant system info / screenshot / lock
+            isVolumeCommand(cmd) -> handleVolumeCommand(cmd)
+            cmd == "volume" -> RouteResult("Abhi volume ${deviceController.getVolumePercent()}% hai.", isAction = true)
+            isBrightnessCommand(cmd) -> handleBrightnessCommand(cmd)
+            isSystemInfoCommand(cmd) -> handleSystemInfoCommand(cmd)
+            isScreenGlobalCommand(cmd) -> handleScreenGlobalCommand(cmd)
+
             // Settings / WiFi / Network / Bluetooth
             cmd.contains("setting") || cmd.contains("wifi") || cmd.contains("network") ||
                 cmd.contains("bluetooth") || cmd.contains("internet") -> {
@@ -151,11 +164,8 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                     RouteResult(friendlyOpenReply(appName, r), isAction = true)
                 }
             }
-            listOf(" khol do", " kholo", " chalu karo", " chalao", " open karo", " launch karo").any { cmd.endsWith(it) } -> {
-                val suffix = listOf(" khol do", " kholo", " chalu karo", " chalao", " open karo", " launch karo").first { cmd.endsWith(it) }
-                val appName = cmd.removeSuffix(suffix)
-                    .removePrefix("mujhe ").removePrefix("mera ").removePrefix("zara ")
-                    .removePrefix("bhai ").removePrefix("please ").trim()
+            isAppLaunchCommand(cmd) -> {
+                val appName = extractAppLaunchName(cmd, original)
                 if (appName.isBlank()) RouteResult("Kaunsa app kholna hai, batao na?", isAction = true)
                 else {
                     val r = appLauncher.openApp(appName)
@@ -175,30 +185,6 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                 val r = if (turnOn) deviceController.torchOn() else deviceController.torchOff()
                 RouteResult(friendlyAction(r, if (turnOn) "Lo, torch on kar di." else "Theek hai, torch band kar di."), isAction = true)
             }
-            cmd.contains("brightness") -> {
-                val pct = cmd.filter { it.isDigit() }.toIntOrNull()
-                    ?: when {
-                        listOf("badhao", "increase", "up", "zyada", "more").any { cmd.contains(it) } ->
-                            (deviceController.getVolumePercent() + 10).coerceIn(0, 100)
-                        listOf("kam", "decrease", "down", "less", "ghatao").any { cmd.contains(it) } -> 30
-                        else -> null
-                    }
-                if (pct == null) RouteResult("Brightness 0 se 100 ke beech batao, jaise brightness 40.", isAction = true)
-                else RouteResult(friendlyAction(deviceController.setBrightness(pct), "Ho gaya, brightness ${pct.coerceIn(0,100)}% kar di."), isAction = true)
-            }
-            cmd.contains("volume") -> {
-                val pct = cmd.filter { it.isDigit() }.toIntOrNull()
-                    ?: when {
-                        listOf("badhao", "increase", "up", "zyada", "more").any { cmd.contains(it) } ->
-                            (deviceController.getVolumePercent() + 10).coerceIn(0, 100)
-                        listOf("kam", "decrease", "down", "less", "ghatao", "mute").any { cmd.contains(it) } -> 0
-                        else -> null
-                    }
-                if (pct == null) RouteResult("Volume 0 se 100 ke beech batao, jaise volume 60.", isAction = true)
-                else RouteResult(friendlyAction(deviceController.setVolume(pct), "Done! Volume ${pct.coerceIn(0,100)}% set kar diya."), isAction = true)
-            }
-            cmd == "volume" -> RouteResult("Abhi volume ${deviceController.getVolumePercent()}% hai.", isAction = true)
-
             // 3) Memory
             cmd.startsWith("remember ") -> {
                 val payload = original.substringAfter(' ', "")
@@ -335,7 +321,8 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             "rename file", "alarm", "timer", "meeting", "generate image", "generate video", "edit media",
             "last call", "last notification", "reply suggestion", "create website", "create python",
             "code ", "स्क्रॉल", "स्वाइप", "टैप", "बैक", "पीछे", "होम", "टॉर्च", "यूट्यूब",
-            "खोलो", "खोल दो", "चालू करो", "बजाओ"
+            "खोलो", "खोल दो", "चालू करो", "बजाओ", "volume", "brightness", "battery",
+            "screenshot", "lock screen", "आवाज़", "ब्राइटनेस", "बैटरी", "स्क्रीनशॉट", "स्क्रीन लॉक"
         )
         return actionHints.any { cmd.contains(it) }
     }
@@ -449,6 +436,9 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                 else "Settings kholne me problem aayi."
             }
             "gesture" -> executeGesture(obj, friendly)
+            "screenshot" -> executeGlobalAction("screenshot", friendly.ifBlank { "Screenshot le liya." })
+            "lock_screen" -> executeGlobalAction("lock_screen", friendly.ifBlank { "Phone lock kar diya." })
+            "system_info" -> handleSystemInfoCommand(obj.optString("type", "").ifBlank { userText }).text
             "code" -> executeCode(obj, userText, friendly)
             else -> friendly.ifBlank { "Theek hai, main yahin hoon!" }
         }
@@ -524,6 +514,184 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
         }
     }
 
+    // ---- Feature #1: direct app launch, volume/brightness, system info, screenshot & lock ----
+
+    private val APP_LAUNCH_SUFFIXES = listOf(
+        " khol do", " kholo", " khol", " chalu karo", " chalao", " open karo",
+        " launch karo", " start karo", " ओपन करो", " खोल दो", " खोलो", " खोल",
+        " चालू करो", " चलाओ", " शुरू करो"
+    )
+
+    private fun isAppLaunchCommand(cmd: String): Boolean {
+        val c = cmd.trim()
+        if (APP_LAUNCH_SUFFIXES.any { c.endsWith(it) }) return true
+        return Regex("^\\s*(open|launch|start|kholo|khol)\\s+\\S").containsMatchIn(c) &&
+            !c.contains("volume") && !c.contains("brightness") && !c.contains("torch")
+    }
+
+    private fun extractAppLaunchName(cmd: String, original: String): String {
+        val c = cmd.trim()
+        val suffix = APP_LAUNCH_SUFFIXES.firstOrNull { c.endsWith(it) }
+        val base = if (suffix != null) c.removeSuffix(suffix) else original.substringAfter(' ')
+        return base.trim()
+            .removePrefix("mujhe ").removePrefix("mera ").removePrefix("zara ")
+            .removePrefix("bhai ").removePrefix("please ").removePrefix("ko ")
+            .removePrefix("मुझे ").removePrefix("ज़रा ").removePrefix("अपना ")
+            .trim()
+    }
+
+    private fun isVolumeCommand(cmd: String): Boolean {
+        val padded = " $cmd "
+        return Regex("\\b(volume|awaaz|aawaz|mute|unmute)\\b").containsMatchIn(padded) ||
+            listOf("आवाज़", "आवाज", "वॉल्यूम", "म्यूट").any { cmd.contains(it) }
+    }
+
+    private fun handleVolumeCommand(cmd: String): RouteResult {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            ?: return RouteResult("Volume control abhi available nahi hai.", isAction = true)
+        val stream = AudioManager.STREAM_MUSIC
+        val max = am.getStreamMaxVolume(stream).coerceAtLeast(1)
+        val padded = " $cmd "
+        val explicitPct = Regex("\\b(\\d{1,3})\\b").find(cmd)?.groupValues?.get(1)?.toIntOrNull()
+        val isMute = listOf("mute", "silent", "म्यूट", "साइलेंट").any { padded.contains(it) }
+        var target: Int? = when {
+            listOf("full", "max", "maximum", "पूरा", "पूरी", "अधिकतम", "फुल").any { cmd.contains(it) } -> 100
+            listOf("mute", "silent", "zero", "off", "म्यूट", "साइलेंट", "बंद", "शून्य").any { padded.contains(it) } -> 0
+            listOf("unmute", "अनम्यूट").any { cmd.contains(it) } -> deviceController.getVolumePercent().coerceAtLeast(30)
+            explicitPct != null -> explicitPct.coerceIn(0, 100)
+            listOf("up", "badhao", "badha", "increase", "raise", "plus", "zyada", "ज़्यादा", "ज्यादा", "बढ़ाओ", "बढाओ", "बढ़ा").any { padded.contains(it) } -> {
+                am.adjustStreamVolume(stream, AudioManager.ADJUST_RAISE, 0)
+                null
+            }
+            listOf("down", "kam", "decrease", "lower", "minus", "less", "कम", "घटाओ", "घटा").any { padded.contains(it) } -> {
+                am.adjustStreamVolume(stream, AudioManager.ADJUST_LOWER, 0)
+                null
+            }
+            else -> null
+        }
+        if (target == null && explicitPct == null &&
+            !listOf("up", "badhao", "badha", "increase", "raise", "plus", "zyada", "ज़्यादा", "ज्यादा", "बढ़ाओ", "बढाओ", "बढ़ा",
+                "down", "kam", "decrease", "lower", "minus", "less", "कम", "घटाओ", "घटा").any { padded.contains(it) }
+        ) return RouteResult("Volume 0 se 100 ke beech batao, jaise volume 60.", isAction = true)
+        if (target != null) {
+            am.setStreamVolume(stream, (target / 100f * max).roundToInt(), 0)
+        }
+        val pct = (am.getStreamVolume(stream) * 100f / max).roundToInt().coerceIn(0, 100)
+        return RouteResult(when {
+            isMute || pct == 0 -> "Mute kar diya, volume 0%."
+            target == 100 || pct == 100 -> "Full volume kar diya, 100%."
+            else -> "Ho gaya, abhi volume $pct% hai."
+        }, isAction = true)
+    }
+
+    private fun isBrightnessCommand(cmd: String): Boolean =
+        cmd.contains("brightness") || cmd.contains("ब्राइटनेस") || cmd.contains("चमक") ||
+            Regex("\\b(bright|dim)\\b").containsMatchIn(" $cmd ")
+
+    private fun handleBrightnessCommand(cmd: String): RouteResult {
+        if (!Settings.System.canWrite(context)) {
+            try {
+                deviceController.requestWriteSettings()
+            } catch (e: Exception) {
+                Log.w(TAG, "WRITE_SETTINGS launch failed: ${e.message}")
+            }
+            return RouteResult("Brightness badalne ke liye 'Modify system settings' ON karo, Settings khol diya.", isAction = true)
+        }
+        val cur = try {
+            Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+        } catch (_: Exception) {
+            128
+        }
+        val curPct = (cur * 100f / 255f).roundToInt().coerceIn(0, 100)
+        val padded = " $cmd "
+        val explicitPct = Regex("\\b(\\d{1,3})\\b").find(cmd)?.groupValues?.get(1)?.toIntOrNull()
+        val target = when {
+            explicitPct != null -> explicitPct.coerceIn(0, 100)
+            listOf("full", "max", "maximum", "पूरा", "पूरी", "अधिकतम", "फुल").any { cmd.contains(it) } -> 100
+            listOf("low", "min", "minimum", "dim", "कम", "धीमा", "मिनिमम").any { padded.contains(it) } -> 20
+            listOf("up", "badhao", "increase", "raise", "plus", "zyada", "बढ़ाओ", "ज़्यादा", "ज्यादा").any { padded.contains(it) } ->
+                (curPct + 15).coerceIn(0, 100)
+            listOf("down", "decrease", "lower", "minus", "less", "घटाओ").any { padded.contains(it) } ->
+                (curPct - 15).coerceIn(0, 100)
+            else -> null
+        }
+        if (target == null) return RouteResult("Brightness 0 se 100 ke beech batao, jaise brightness 40.", isAction = true)
+        val r = deviceController.setBrightness(target)
+        return RouteResult(friendlyAction(r, "Ho gaya, brightness $target% kar di."), isAction = true)
+    }
+
+    private fun isSystemInfoCommand(cmd: String): Boolean {
+        val padded = " $cmd "
+        return Regex("\\b(battery|time|date)\\b").containsMatchIn(padded) ||
+            listOf("बैटरी", "समय", "कितने बजे", "कितना बजा", "तारीख", "तिथि").any { cmd.contains(it) }
+    }
+
+    private fun handleSystemInfoCommand(cmd: String): RouteResult {
+        val padded = " $cmd "
+        val text = when {
+            Regex("\\bbattery\\b").containsMatchIn(padded) || cmd.contains("बैटरी") -> {
+                val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+                val pct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+                if (pct in 0..100) "Abhi battery $pct% hai."
+                else "Battery level abhi read nahi ho paya."
+            }
+            Regex("\\btime\\b").containsMatchIn(padded) || listOf("समय", "कितने बजे", "कितना बजा").any { cmd.contains(it) } -> {
+                val formatted = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
+                "Abhi time $formatted hai."
+            }
+            else -> {
+                val formatted = SimpleDateFormat("EEEE, d MMMM yyyy", Locale.getDefault()).format(Date())
+                "Aaj ki tarikh $formatted hai."
+            }
+        }
+        return RouteResult(text, isAction = true)
+    }
+
+    private fun isScreenGlobalCommand(cmd: String): Boolean {
+        val padded = " $cmd "
+        return listOf("screenshot", "screen shot", "स्क्रीनशॉट", "स्क्रीन शॉट", "फोटो खींचो", "स्क्रीन की फोटो").any { padded.contains(it) } ||
+            listOf("lock screen", "phone lock", "lock phone", "screen lock", "स्क्रीन लॉक", "लॉक स्क्रीन", "फोन लॉक", "लॉक करो").any { padded.contains(it) }
+    }
+
+    private fun handleScreenGlobalCommand(cmd: String): RouteResult {
+        val padded = " $cmd "
+        val isScreenshot = listOf("screenshot", "screen shot", "स्क्रीनशॉट", "स्क्रीन शॉट", "फोटो खींचो", "स्क्रीन की फोटो").any { padded.contains(it) }
+        return RouteResult(
+            executeGlobalAction(if (isScreenshot) "screenshot" else "lock_screen",
+                if (isScreenshot) "Screenshot le liya." else "Phone lock kar diya."),
+            isAction = true
+        )
+    }
+
+    private fun executeGlobalAction(type: String, friendly: String): String {
+        val svc = UltronAccessibilityService.instance
+        if (svc == null || !UltronAccessibilityService.isEnabled(context)) {
+            return openAccessibilitySettingsFor("screenshot/lock screen")
+        }
+        val ok = try {
+            when (type) {
+                "screenshot" -> svc.doScreenshot()
+                "lock_screen" -> svc.doLockScreen()
+                else -> false
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Global action $type failed: ${e.message}")
+            false
+        }
+        return if (ok) friendly else "Screenshot/lock abhi nahi ho paya, ek baar phir bolo na."
+    }
+
+    private fun openAccessibilitySettingsFor(what: String): String {
+        try {
+            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+        } catch (e: Exception) {
+            Log.w(TAG, "Accessibility settings launch failed: ${e.message}")
+        }
+        return "Accessibility OFF hai. Settings me 'Ultron Android Automation' ON karo, phir main $what kar dunga."
+    }
+
     /** Direct HOME launch works from the background service with zero Accessibility dependency. */
     private fun isHomeCommand(cmd: String): Boolean {
         val c = cmd.trim()
@@ -576,17 +744,12 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
         val type = obj.optString("type", "scroll_down").lowercase(Locale.ROOT)
         // Home never needs Accessibility: always use the direct launcher intent.
         if (type.contains("home")) return goHomeDirect().text
+        if (type.contains("screenshot")) return executeGlobalAction("screenshot", friendly.ifBlank { "Screenshot le liya." })
+        if (type.contains("lock")) return executeGlobalAction("lock_screen", friendly.ifBlank { "Phone lock kar diya." })
 
         val svc = UltronAccessibilityService.instance
         if (svc == null || !UltronAccessibilityService.isEnabled(context)) {
-            try {
-                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                })
-            } catch (e: Exception) {
-                Log.w(TAG, "Accessibility settings launch failed: ${e.message}")
-            }
-            return "Accessibility OFF hai. Settings me 'Ultron Android Automation' ON karo, phir main scroll/tap/swipe/back kar dunga."
+            return openAccessibilitySettingsFor("scroll/tap/swipe/back")
         }
         val w = svc.screenWidth()
         val h = svc.screenHeight()

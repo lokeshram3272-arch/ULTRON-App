@@ -2,12 +2,15 @@ package com.ultron.app
 
 import android.Manifest
 import android.app.SearchManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
+import android.os.Build
+import android.os.Environment
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
@@ -31,12 +34,15 @@ class CommandRouter(private val context: Context) {
         val text: String,
         val isAction: Boolean,
         val isPending: Boolean = false,
-        val speak: Boolean = true
+        val speak: Boolean = true,
+        val isCodeRequest: Boolean = false
     )
 
     val appLauncher = AppLauncher(context)
     val deviceController = DeviceController(context)
     val memoryManager = MemoryManager(context)
+    val ultronMemory = UltronMemory(context)
+    private val notesPrefs = context.getSharedPreferences("ultron_notes", Context.MODE_PRIVATE)
     val mediaEditor = MediaEditor(context)
     val freeMediaModels = FreeMediaModels()
     val callHandler = CallHandler(context)
@@ -45,7 +51,7 @@ class CommandRouter(private val context: Context) {
     val projectBuilder = ProjectBuilder(context)
     val meetingManager = MeetingManager(context)
 
-    private val companionPrompt = """
+    private val companionPromptBase = """
 You are Ultron, an Android assistant WITH full device control through the app. NEVER say you cannot open apps, play music, search YouTube, or control the device. Never say you are text-only or cannot access the device.
 When the user asks to perform an action, reply with ONLY a JSON object (no markdown):
 - Play/search YouTube: {"action":"youtube_search","query":"<search term>","reply":"<short Hindi/Hinglish confirmation>"}
@@ -64,12 +70,28 @@ If the user is asking to play/search something on YouTube, extract ONLY the clea
 For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly Hindi/Hinglish sentences.
 """.trimIndent()
 
+    private fun systemPrompt(): String {
+        val facts = ultronMemory.getFacts()
+        return if (facts.isEmpty()) companionPromptBase
+        else "$companionPromptBase\n\nUser facts to remember: ${facts.joinToString("; ")}"
+    }
+
     interface ChatCallback {
         fun onReply(text: String)
     }
 
     fun processCommand(rawInput: String): String {
         val routed = route(rawInput)
+        if (routed.isCodeRequest) {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            var reply = ""
+            handleCodingRequest(rawInput.trim()) { reply = it.text; latch.countDown() }
+            try {
+                latch.await(45, java.util.concurrent.TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+            }
+            return reply.ifBlank { "Code banane me issue aaya, phir se try karo na." }
+        }
         if (!routed.isPending) return routed.text.ifBlank { "Bhai, kuch aur bolo na?" }
         val latch = java.util.concurrent.CountDownLatch(1)
         var reply = ""
@@ -86,6 +108,10 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
 
     fun handleUserMessage(rawInput: String, onFinal: (RouteResult) -> Unit) {
         val routed = route(rawInput)
+        if (routed.isCodeRequest) {
+            handleCodingRequest(rawInput.trim(), onFinal)
+            return
+        }
         // Device actions execute directly; everything else goes to the AI companion brain.
         if (routed.isAction) {
             onFinal(routed.copy(text = routed.text.ifBlank { "Bhai, kuch aur bolo na?" }))
@@ -107,6 +133,21 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
         if (cmd.isEmpty()) return RouteResult("Kuch bolo na, main sun raha hoon.", isAction = false)
 
         return when {
+            // Feature #3: smart memory, quick notes, local coding agent
+            isSmartMemorySaveCommand(cmd) -> handleSmartMemorySave(original)
+            isMemoryListCommand(cmd) -> handleSmartMemoryList()
+            isMemoryClearCommand(cmd) -> {
+                ultronMemory.clearFacts()
+                RouteResult("Theek hai, saari yaad clear kar di.", isAction = true)
+            }
+            isNoteSaveCommand(cmd) -> handleNoteSave(original)
+            isNoteListCommand(cmd) -> handleNoteList()
+            isNoteClearCommand(cmd) -> {
+                clearNotes()
+                RouteResult("Theek hai, saare notes clear kar diye.", isAction = true)
+            }
+            isCodingRequestCommand(cmd) -> RouteResult("", isAction = false, isPending = true, isCodeRequest = true)
+
             // 1) App launcher
             cmd in listOf("all apps", "list apps", "apps list", "sab apps", "saare apps") -> {
                 val apps = appLauncher.getAllInstalledApps()
@@ -261,17 +302,11 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                 RouteResult(if (msg == null) "Abhi koi supported notification nahi aayi." else "Last notification ${msg.packageName} se: ${msg.title ?: ""} ${msg.text ?: ""}".trim(), isAction = true)
             }
 
-            // 10) Coding agent
+            // 10) Coding agent (raw code generated + saved to Downloads/Ultron)
             cmd.startsWith("code ") -> {
-                val prompt = original.substringAfter("code ", "").trim()
-                if (prompt.isBlank()) RouteResult("Kis code me help chahiye? Batao.", isAction = true)
-                else {
-                    if (!codingAgent.isConfigured()) RouteResult("Coding ke liye Gemini API key set nahi hai. Pehle key set karo.", isAction = true)
-                    else {
-                        // Lightweight sync fallback: don't block; give clear message
-                        RouteResult("Coding request mil gaya. Is feature ko background se wire karna best rahega; abhi Gemini key configured hai.", isAction = true)
-                    }
-                }
+                if (original.substringAfter("code ", "").trim().isBlank())
+                    RouteResult("Kis code me help chahiye? Batao.", isAction = true)
+                else RouteResult("", isAction = false, isPending = true, isCodeRequest = true)
             }
 
             // 11) Project builder
@@ -320,7 +355,9 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             "code ", "स्क्रॉल", "स्वाइप", "टैप", "बैक", "पीछे", "होम", "टॉर्च", "यूट्यूब",
             "खोलो", "खोल दो", "चालू करो", "बजाओ", "volume", "brightness", "battery",
             "screenshot", "lock screen", "आवाज़", "ब्राइटनेस", "बैटरी", "स्क्रीनशॉट", "स्क्रीन लॉक",
-            "call ", "whatsapp", "pause", "next song", "previous song", "कॉल", "व्हाट्सएप", "अलार्म", "टाइमर"
+            "call ", "whatsapp", "pause", "next song", "previous song", "कॉल", "व्हाट्सएप", "अलार्म", "टाइमर",
+            "yaad rakh", "kya yaad", "my memories", "memory clear", "note save", "save note", "show notes",
+            "mere notes", "notes clear", "website bana", "script bana", "code likho", "याद रख", "नोट", "वेबसाइट"
         )
         return actionHints.any { cmd.contains(it) }
     }
@@ -789,6 +826,258 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
         }
     }
 
+    // ---- Feature #3: smart memory, quick notes, local coding agent & Downloads/Ultron saver ----
+
+    private fun isSmartMemorySaveCommand(cmd: String): Boolean {
+        if (cmd.contains("=")) return false // keep the legacy "remember key = value" route
+        if (cmd.startsWith("do you remember") || cmd.contains("kya yaad") || cmd.contains("क्या याद")) return false
+        val c = " $cmd "
+        return c.contains("remember ") || c.contains("yaad rakh") ||
+            c.contains("याद रख") || c.contains("save fact") || c.contains("fact save") ||
+            c.contains("स्मृति में")
+    }
+
+    private fun handleSmartMemorySave(original: String): RouteResult {
+        val fact = original.trim()
+            .replace(Regex("(?i)^\\s*(please\\s+|zara\\s+)?(remember\\s+(that\\s+)?|save\\s+fact\\s*(that\\s+)?|yaad\\s+rakhna\\s*(ki\\s+)?|yaad\\s+rakh\\s+le\\s*(ki\\s+)?|fact\\s+save\\s*(karo\\s+)?)\\s*[:\\-]?\\s*"), "")
+            .replace(Regex("(?i)\\s+(yaad\\s+rakhna|yaad\\s+rakh\\s+le|save\\s+karo|remember\\s+this)$"), "")
+            .replace(Regex("(याद\\s+रखना|याद\\s+रख\\s+ले|सेव\\s+करो|फैक्ट\\s+सेव|फ़ैक्ट\\s+सेव|कि\\s*$)"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .trim('"', '\'', ',', '.')
+        if (fact.isBlank() || fact.length < 2) {
+            return RouteResult("Kya yaad rakhun, batao na?", isAction = true)
+        }
+        return if (ultronMemory.saveFact(fact)) {
+            RouteResult("Theek hai bhai, maine yaad rakh liya!", isAction = true)
+        } else RouteResult("Fact save nahi ho paya, phir se bolo na.", isAction = true)
+    }
+
+    private fun isMemoryListCommand(cmd: String): Boolean {
+        val c = cmd.trim()
+        return c in setOf(
+            "kya yaad hai", "my memories", "saved memories", "my facts", "saved facts",
+            "facts", "list facts", "memory list", "क्या याद है", "मेरी यादें", "यादें दिखाओ", "याद दिखाओ"
+        ) || c.contains("kya yaad hai") || c.contains("my memories")
+    }
+
+    private fun handleSmartMemoryList(): RouteResult {
+        val facts = ultronMemory.getFacts()
+        val text = if (facts.isEmpty()) "Abhi tumhari koi fact saved nahi hai."
+        else "Maine ye yaad rakh rakha hai:\n" + facts.mapIndexed { i, f -> "${i + 1}. $f" }.joinToString("\n")
+        return RouteResult(text, isAction = true)
+    }
+
+    private fun isMemoryClearCommand(cmd: String): Boolean {
+        val c = cmd.trim()
+        return c in setOf(
+            "memory clear", "clear facts", "forget all facts", "clear all facts",
+            "सब यादें मिटाओ", "यादें मिटाओ", "सब भूल जाओ"
+        ) || c.contains("memory clear")
+    }
+
+    private fun loadNotes(): List<String> {
+        val raw = notesPrefs.getString("items", "[]").orEmpty()
+        return try {
+            val arr = org.json.JSONArray(raw)
+            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun saveNote(text: String) {
+        val clean = text.trim().replace(Regex("\\s+"), " ")
+        val updated = (loadNotes() + clean).takeLast(50)
+        notesPrefs.edit().putString("items", org.json.JSONArray(updated).toString()).apply()
+    }
+
+    private fun clearNotes() {
+        notesPrefs.edit().remove("items").apply()
+    }
+
+    private fun isNoteSaveCommand(cmd: String): Boolean {
+        val c = " $cmd "
+        return listOf(
+            "note save karo", "save note", "add note", "note likho", "note laga",
+            "नोट सेव करो", "नोट लिखो", "नोट सेव", "नोट जोड़ो"
+        ).any { c.contains(it) }
+    }
+
+    private fun handleNoteSave(original: String): RouteResult {
+        val note = original.trim()
+            .replace(Regex("(?i)^\\s*(please\\s+)?(note\\s+save\\s+karo|save\\s+note|add\\s+note|note\\s+likho|note\\s+laga\\s*(karo\\s+)?)\\s*[:\\-]?\\s*"), "")
+            .replace(Regex("^\\s*(नोट\\s+सेव\\s+करो|नोट\\s+लिखो|नोट\\s+जोड़ो|नोट\\s+सेव)\\s*[:\\-]?\\s*"), "")
+            .replace(Regex("\\s+"), " ").trim()
+        if (note.isBlank()) return RouteResult("Note me kya likhun, batao na?", isAction = true)
+        saveNote(note)
+        return RouteResult("Theek hai bhai, note save kar liya!", isAction = true)
+    }
+
+    private fun isNoteListCommand(cmd: String): Boolean {
+        val c = cmd.trim()
+        return c in setOf(
+            "mere notes dikhao", "show notes", "my notes", "notes dikhao", "notes list", "notes",
+            "मेरे नोट्स दिखाओ", "नोट्स दिखाओ", "नोट दिखाओ", "मेरे नोट्स"
+        ) || c.contains("notes dikhao") || c.contains("mere notes") || c.contains("नोट्स दिखाओ")
+    }
+
+    private fun handleNoteList(): RouteResult {
+        val notes = loadNotes()
+        val text = if (notes.isEmpty()) "Abhi koi note saved nahi hai."
+        else "Tumhare notes:\n" + notes.mapIndexed { i, n -> "${i + 1}. $n" }.joinToString("\n")
+        return RouteResult(text, isAction = true)
+    }
+
+    private fun isNoteClearCommand(cmd: String): Boolean {
+        val c = cmd.trim()
+        return c in setOf(
+            "notes clear karo", "clear notes", "delete notes", "remove notes",
+            "नोट्स क्लियर करो", "नोट्स हटाओ", "सब नोट्स हटाओ"
+        ) || c.contains("notes clear")
+    }
+
+    private fun isCodingRequestCommand(cmd: String): Boolean {
+        val c = " $cmd "
+        if (cmd.startsWith("create website ") || cmd.startsWith("create python ")) return false
+        val kinds = listOf(
+            "html", "website", "webpage", "web site", "webapp", "web app",
+            "python", "script", "code", "javascript", "kotlin", "css",
+            "कोड", "वेबसाइट", "वेब साइट", "स्क्रिप्ट", "पाइथन"
+        )
+        if (kinds.none { c.contains(it) }) return false
+        val verbs = listOf(
+            "bana", "banao", "bana do", "banado", "build", "create", "make", "write", "likho",
+            "likh do", "likhdo", "generate", "chahiye", "need", "want",
+            "बनाओ", "बना दो", "बनादो", "लिखो", "लिख दो", "लिखदो", "चाहिए", "कोड"
+        )
+        return verbs.any { c.contains(it) }
+    }
+
+    private fun handleCodingRequest(userText: String, onResult: (RouteResult) -> Unit) {
+        Thread {
+            val reply = generateAndSaveCode(userText)
+            onResult(RouteResult(reply, isAction = true))
+        }.start()
+    }
+
+    private fun cleanRawCode(raw: String): String {
+        val fence = Regex("```[A-Za-z0-9_+-]*\\s*\\n?([\\s\\S]*?)```").find(raw.trim())
+        val body = if (fence != null) fence.groupValues[1] else raw.trim().trim('`')
+        return body.trim()
+    }
+
+    private fun detectCodeExtension(prompt: String, code: String): String {
+        val p = prompt.lowercase(Locale.ROOT)
+        val c = code.lowercase(Locale.ROOT)
+        Regex("\\.([a-z]{2,5})(?:\\b|$)").find(p)?.groupValues?.get(1)?.lowercase(Locale.ROOT)
+            ?.takeIf { it in setOf("html", "py", "js", "txt", "kt", "css", "json") }?.let { return it }
+        return when {
+            c.contains("<!doctype html") || c.contains("<html") || c.contains("<body") ||
+                p.contains("html") || p.contains("website") || p.contains("webpage") ||
+                p.contains("web site") || p.contains("वेबसाइट") || p.contains("वेब साइट") -> "html"
+            p.contains("python") || p.contains("पाइथन") || c.contains("def ") || c.contains("import ") -> "py"
+            p.contains("javascript") || p.contains("js ") || p.contains("function ") -> "js"
+            p.contains("kotlin") || c.contains("fun main") -> "kt"
+            p.contains("css") -> "css"
+            else -> "txt"
+        }
+    }
+
+    private fun deriveCodeFileName(prompt: String, ext: String): String {
+        Regex("(?i)\\b([A-Za-z0-9_-]+\\.(?:html|py|js|txt|kt|css|json))\\b")
+            .find(prompt)?.groupValues?.get(1)?.let { return it }
+        val cleaned = prompt.lowercase(Locale.ROOT)
+            .replace(Regex("(?i)\\b(script|website|webpage|web|site|code|file|for|the|a|an|simple|complete|working|please|mujhe|mere|banao|bana|banado|bana\\s?do|build|create|make|write|likho|likh\\s?do|generate|python|html|javascript|js|kotlin|css|in|with|and|of|to)\\b"), " ")
+            .replace(Regex("(वेबसाइट|वेब\\s?साइट|कोड|स्क्रिप्ट|पाइथन|बनाओ|बना\\s?दो|लिखो|लिख\\s?दो|चाहिए|फ़ाइल|फाइल|के\\s?लिए|मुझे|मेरे|का|के|की|और|में)"), " ")
+            .replace(Regex("[^a-z0-9]+"), "_")
+            .trim('_')
+        val stop = setOf("ultron", "new", "good", "nice", "ek", "one", "ban", "karo")
+        val base = cleaned.split('_').filter { it.length >= 3 && it !in stop }.take(2).joinToString("_")
+        return (base.ifBlank { "ultron_code" }) + ".$ext"
+    }
+
+    private fun saveCodeToDownloads(fileName: String, code: String): Result<String> = runCatching {
+        val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "ultron_code.txt" }
+        val mime = when (safeName.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
+            "html" -> "text/html"
+            "py" -> "text/x-python"
+            "js" -> "application/javascript"
+            "kt" -> "text/x-kotlin"
+            "css" -> "text/css"
+            "json" -> "application/json"
+            else -> "text/plain"
+        }
+        val relPath = "${Environment.DIRECTORY_DOWNLOADS}/Ultron"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, relPath)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("MediaStore insert returned null")
+            try {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(code.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                } ?: throw IllegalStateException("Could not open output stream")
+            } catch (e: Exception) {
+                context.contentResolver.delete(uri, null, null)
+                throw e
+            }
+            val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            context.contentResolver.update(uri, done, null, null)
+        } else {
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Ultron")
+            if (!dir.exists() && !dir.mkdirs()) throw IllegalStateException("Could not create Downloads/Ultron")
+            File(dir, safeName).writeText(code, Charsets.UTF_8)
+        }
+        "$relPath/$safeName"
+    }
+
+    private fun generateAndSaveCode(prompt: String, userText: String = prompt): String {
+        val providers = activeProviders()
+        if (providers.isEmpty()) {
+            return "Code banane ke liye Settings (Key) button me API key save karo na."
+        }
+        val codeSystem = """
+You are Ultron, a precise local coding agent on an Android phone.
+Return ONLY clean, complete, working raw source code for a single file that fulfils the user's request.
+No markdown code fences, no backticks, no explanations, no prose before or after the code.
+Choose HTML for websites/webpages, Python for scripts, JavaScript for JS requests.
+""".trimIndent()
+        val failures = mutableListOf<String>()
+        var generated: String? = null
+        for (provider in providers) {
+            try {
+                val result = callProvider(provider, prompt, codeMode = true, codeSystem = codeSystem) { discovered ->
+                    if (provider.name == "Groq") groqModelCache[provider.key] = discovered
+                    else if (provider.name == "Gemini") geminiModelCache[provider.key] = discovered
+                }
+                val clean = result.text?.let { cleanRawCode(it) }.orEmpty()
+                if (result.success && clean.length >= 10) {
+                    generated = clean
+                    break
+                }
+                val err = result.error ?: "empty"
+                val quietSkip = provider.silentOnQuota && (err == "HTTP 402" || err == "HTTP 404")
+                if (!quietSkip) failures.add("${provider.name}: $err")
+            } catch (e: Exception) {
+                failures.add("${provider.name}: ${e.message ?: "error"}")
+            }
+        }
+        val code = generated ?: return "Code banane me issue aaya — " +
+            failures.joinToString(" | ").ifBlank { "all providers unavailable" }
+        val ext = detectCodeExtension(prompt.ifBlank { userText }, code)
+        val fileName = deriveCodeFileName(prompt.ifBlank { userText }, ext)
+        return saveCodeToDownloads(fileName, code).fold(
+            onSuccess = { "Code ready hai! $it me save kar diya." },
+            onFailure = { "Code ban gaya par save nahi ho paya: ${it.message}" }
+        )
+    }
+
     // ---- Feature #1: direct app launch, volume/brightness, system info, screenshot & lock ----
 
     private val APP_LAUNCH_SUFFIXES = listOf(
@@ -1058,48 +1347,7 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
 
     private fun executeCode(obj: org.json.JSONObject, userText: String, friendly: String): String {
         val prompt = obj.optString("prompt", "").trim().ifBlank { userText }
-        val lower = prompt.lowercase(Locale.ROOT)
-        val isWebsite = lower.contains("website") || lower.contains("html") || lower.contains("webpage") || lower.contains("site")
-        val name = (lower.removePrefix("create ").removePrefix("make ").removePrefix("build ")
-            .split(Regex("[\\s,.]+")).firstOrNull { it.length >= 3 && it != "website" && it != "code" }
-            ?: "ultron_code").replace(Regex("[^A-Za-z0-9._-]"), "_").take(24)
-
-        val geminiKey = Prefs.getApiKey(context)
-        if (geminiKey.isNotBlank()) {
-            codingAgent.setApiKeyProvider { geminiKey }
-            val result = codingAgent.generate(CodingAgent.CodeRequest(
-                prompt = "Generate complete working code for: $prompt",
-                systemHint = "You are Ultron coding assistant. Output only clean, complete code without markdown fences."
-            ))
-            if (result.isSuccess) {
-                val code = result.getOrThrow()
-                val ext = when {
-                    isWebsite || code.contains("<!doctype html", ignoreCase = true) || code.contains("<html", ignoreCase = true) -> "html"
-                    lower.contains("python") || lower.contains("py ") -> "py"
-                    lower.contains("kotlin") -> "kt"
-                    lower.contains("javascript") || lower.contains("js ") -> "js"
-                    else -> "txt"
-                }
-                return try {
-                    val dir = File(context.getExternalFilesDir(null) ?: context.filesDir, "ultron_code")
-                    if (!dir.exists()) dir.mkdirs()
-                    val file = File(dir, "$name.$ext")
-                    file.writeText(code)
-                    friendly.ifBlank { "Badhiya! Code bana kar save kar diya." } + " (${file.name})"
-                } catch (e: Exception) {
-                    "Code generate hua par save nahi ho paya: ${e.message}"
-                }
-            }
-        }
-        val spec = if (isWebsite) {
-            ProjectBuilder.ProjectSpec(name, ProjectBuilder.TemplateType.WEBSITE_HTML, prompt)
-        } else {
-            ProjectBuilder.ProjectSpec(name, ProjectBuilder.TemplateType.PYTHON_SCRIPT, prompt)
-        }
-        return projectBuilder.generate(spec).fold(
-            onSuccess = { friendly.ifBlank { "Badhiya! Code template bana diya: ${it.absolutePath}" } },
-            onFailure = { "Code banane me issue: ${it.message}" }
-        )
+        return generateAndSaveCode(prompt, userText)
     }
 
     private fun extractYouTubeQuery(input: String): String =
@@ -1171,6 +1419,9 @@ Commands:
 - call <number> / <number> ko call lagao, whatsapp par <number> ko message bhejo <text>
 - play / pause / next song / previous song
 - create meeting <title>, remember key = value / recall key / list memory
+- yaad rakhna <fact> / kya yaad hai / memory clear
+- note save karo <text> / mere notes dikhao / notes clear karo
+- html website bana do / python script banao / code likho (Downloads/Ultron me save)
 - list files / search file <name>
 - generate image <prompt>
 
@@ -1179,6 +1430,12 @@ Aur normal baat bhi kar sakte ho, main friendly Hinglish me reply karungi.
 
     companion object {
         private const val TAG = "UltronBrain"
+        private val CODE_SYSTEM_PROMPT = """
+You are Ultron, a precise local coding agent on an Android phone.
+Return ONLY clean, complete, working raw source code for a single file that fulfils the user's request.
+No markdown code fences, no backticks, no explanations, no prose before or after the code.
+Choose HTML for websites/webpages, Python for scripts, JavaScript for JS requests.
+""".trimIndent()
         // In-memory discovered model caches, keyed by API key.
         private val groqModelCache = java.util.concurrent.ConcurrentHashMap<String, String>()
         private val geminiModelCache = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -1281,7 +1538,9 @@ Aur normal baat bhi kar sakte ho, main friendly Hinglish me reply karungi.
     private fun callProvider(
         provider: Provider,
         userText: String,
-        onModelDiscovered: (String) -> Unit
+        codeMode: Boolean = false,
+        codeSystem: String = "",
+        onModelDiscovered: (String) -> Unit = {}
     ): ProviderResult {
         return try {
             var model = provider.model
@@ -1292,7 +1551,8 @@ Aur normal baat bhi kar sakte ho, main friendly Hinglish me reply karungi.
                     "${provider.endpoint}/$model:generateContent?key=${provider.key}"
                 } else provider.endpoint
 
-                val body = if (provider.isGemini) buildGeminiBody(userText) else buildOpenAiBody(model, userText)
+                val body = if (provider.isGemini) buildGeminiBody(userText, codeMode, codeSystem)
+                    else buildOpenAiBody(model, userText, codeMode, codeSystem)
                 val res = postJson(endpoint, body.toString(), provider.key, bearer = !provider.isGemini)
 
                 if (res.code !in 200..299) {
@@ -1330,34 +1590,45 @@ Aur normal baat bhi kar sakte ho, main friendly Hinglish me reply karungi.
         }
     }
 
-    private fun buildGeminiBody(userText: String) = org.json.JSONObject().apply {
+    private fun buildGeminiBody(
+        userText: String,
+        codeMode: Boolean = false,
+        codeSystem: String = ""
+    ) = org.json.JSONObject().apply {
+        val sys = if (codeMode) codeSystem.ifBlank { CODE_SYSTEM_PROMPT } else systemPrompt()
         put("systemInstruction", org.json.JSONObject().apply {
-            put("parts", org.json.JSONArray().put(org.json.JSONObject().put("text", companionPrompt)))
+            put("parts", org.json.JSONArray().put(org.json.JSONObject().put("text", sys)))
         })
         put("contents", org.json.JSONArray().put(org.json.JSONObject().apply {
             put("role", "user")
             put("parts", org.json.JSONArray().put(org.json.JSONObject().put("text", userText)))
         }))
         put("generationConfig", org.json.JSONObject().apply {
-            put("temperature", 0.8)
-            put("maxOutputTokens", 180)
+            put("temperature", if (codeMode) 0.2 else 0.8)
+            put("maxOutputTokens", if (codeMode) 4096 else 180)
         })
     }
 
-    private fun buildOpenAiBody(model: String, userText: String) = org.json.JSONObject().apply {
+    private fun buildOpenAiBody(
+        model: String,
+        userText: String,
+        codeMode: Boolean = false,
+        codeSystem: String = ""
+    ) = org.json.JSONObject().apply {
+        val sys = if (codeMode) codeSystem.ifBlank { CODE_SYSTEM_PROMPT } else systemPrompt()
         put("model", model)
         put("messages", org.json.JSONArray().apply {
             put(org.json.JSONObject().apply {
                 put("role", "system")
-                put("content", companionPrompt)
+                put("content", sys)
             })
             put(org.json.JSONObject().apply {
                 put("role", "user")
                 put("content", userText)
             })
         })
-        put("temperature", 0.8)
-        put("max_tokens", 180)
+        put("temperature", if (codeMode) 0.2 else 0.8)
+        put("max_tokens", if (codeMode) 4096 else 180)
     }
 
     private fun parseGeminiReply(raw: String): String =

@@ -134,7 +134,10 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                 )
             }
 
-            // Accessibility gestures: scroll / swipe / tap / click / back / home
+            // 1) Direct Home intent — no Accessibility permission needed.
+            isHomeCommand(cmd) -> goHomeDirect()
+
+            // Accessibility gestures: scroll / swipe / tap / click / back
             isGestureCommand(cmd) -> {
                 val gestureType = inferGestureType(cmd)
                 RouteResult(executeGesture(org.json.JSONObject().put("type", gestureType), ""), isAction = true)
@@ -161,10 +164,12 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             }
 
             // 2) Device controls (torch / flashlight, brightness, volume)
-            cmd.contains("torch") || cmd.contains("flashlight") -> {
+            cmd.contains("torch") || cmd.contains("flashlight") ||
+                cmd.contains("टॉर्च") || cmd.contains("टार्च") ||
+                cmd.contains("फ्लैशलाइट") || cmd.contains("फ्लैश") -> {
                 val turnOn = when {
-                    listOf("off", "band", "bnd", "khatam", "close").any { cmd.contains(it) } -> false
-                    listOf("on", "chalu", "chalao", "jala", "jalao", "start").any { cmd.contains(it) } -> true
+                    listOf("off", "band", "bnd", "khatam", "close", "ऑफ", "बंद", "बन्द").any { cmd.contains(it) } -> false
+                    listOf("on", "chalu", "chalao", "jala", "jalao", "start", "ऑन", "चालू", "चलाओ", "जलाओ", "जला").any { cmd.contains(it) } -> true
                     else -> !deviceController.isTorchOn()
                 }
                 val r = if (turnOn) deviceController.torchOn() else deviceController.torchOff()
@@ -329,7 +334,8 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             "remember", "recall", "forget", "memory", "list apps", "all apps", "search file", "list files",
             "rename file", "alarm", "timer", "meeting", "generate image", "generate video", "edit media",
             "last call", "last notification", "reply suggestion", "create website", "create python",
-            "code "
+            "code ", "स्क्रॉल", "स्वाइप", "टैप", "बैक", "पीछे", "होम", "टॉर्च", "यूट्यूब",
+            "खोलो", "खोल दो", "चालू करो", "बजाओ"
         )
         return actionHints.any { cmd.contains(it) }
     }
@@ -518,30 +524,59 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
         }
     }
 
+    /** Direct HOME launch works from the background service with zero Accessibility dependency. */
+    private fun isHomeCommand(cmd: String): Boolean {
+        val c = cmd.trim()
+        // A gesture on the home screen (e.g. "home screen par scroll karo") is still a gesture.
+        if (listOf("scroll", "swipe", "स्क्रॉल", "स्क्रोल", "स्वाइप", "स्वीप", "टैप", "टेप", "बैक", "पीछे", "वापस").any { c.contains(it) }) return false
+        if (c == "home" || c == "home screen" || c == "go home" || c == "press home" ||
+            c == "home button" || c == "home पर जाओ" || c == "home screen पर जाओ" ||
+            c == "होम" || c == "होम स्क्रीन" || c == "होम पर जाओ" ||
+            c == "होम स्क्रीन पर जाओ" || c == "होम जाओ" || c == "होम पर ले जाओ" ||
+            c == "होम स्क्रीन खोलो") return true
+        return c.contains("होम") && listOf("जाओ", "ले", "खोलो", "स्क्रीन", "पर").any { c.contains(it) }
+    }
+
+    private fun goHomeDirect(): RouteResult {
+        return try {
+            context.startActivity(
+                Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_HOME)
+                    .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            RouteResult("Ho gaya, home screen par le gaya.", isAction = true)
+        } catch (e: Exception) {
+            Log.w(TAG, "Home intent launch failed: ${e.message}")
+            RouteResult("Home screen kholne me issue aaya, phir se try karo na.", isAction = true)
+        }
+    }
+
     private fun isGestureCommand(cmd: String): Boolean {
-        if (cmd.contains("scroll") || cmd.contains("swipe")) return true
+        if (listOf("scroll", "swipe", "स्क्रॉल", "स्क्रोल", "स्वाइप", "स्वीप", "टैप", "टेप", "क्लिक", "बैक", "पीछे", "वापस").any { cmd.contains(it) }) return true
         if (Regex("\\b(tap|click|dabao|dabaya|daba)\\b").containsMatchIn(cmd)) return true
         if (cmd in listOf("back", "go back", "press back", "back button") ||
             cmd.startsWith("go back ") || cmd.endsWith(" back")) return true
-        if (cmd in listOf("home", "go home", "press home", "home button") ||
-            cmd.startsWith("go home ") || cmd.endsWith(" home")) return true
         return false
     }
 
     private fun inferGestureType(cmd: String): String = when {
-        cmd.contains("scroll") && listOf("up", "upar", "oopar", "upper", "top").any { cmd.contains(it) } -> "scroll_up"
-        (cmd.contains("swipe") || cmd.contains("scroll")) &&
-            listOf("left", "baaye", "baye", "baa").any { cmd.contains(it) } -> "swipe_left"
-        (cmd.contains("swipe") || cmd.contains("scroll")) &&
-            listOf("right", "daaye", "daye", "daa").any { cmd.contains(it) } -> "swipe_right"
-        cmd.contains("scroll") || cmd.contains("swipe") -> "scroll_down"
-        cmd.contains("back") -> "back"
-        cmd.contains("home") -> "home"
-        cmd.contains("tap") || cmd.contains("click") || cmd.contains("dabao") || cmd.contains("dabaya") -> "tap"
+        listOf("scroll", "स्क्रॉल", "स्क्रोल").any { cmd.contains(it) } &&
+            listOf("up", "upar", "oopar", "upper", "top", "ऊपर", "उपर").any { cmd.contains(it) } -> "scroll_up"
+        listOf("swipe", "स्वाइप", "स्वीप", "scroll", "स्क्रॉल", "स्क्रोल").any { cmd.contains(it) } &&
+            listOf("left", "baaye", "baye", "baa", "बाएँ", "बायें", "बाए", "बाया").any { cmd.contains(it) } -> "swipe_left"
+        listOf("swipe", "स्वाइप", "स्वीप", "scroll", "स्क्रॉल", "स्क्रोल").any { cmd.contains(it) } &&
+            listOf("right", "daaye", "daye", "daa", "दाएँ", "दायें", "दाए", "दाया").any { cmd.contains(it) } -> "swipe_right"
+        listOf("scroll", "स्क्रॉल", "स्क्रोल", "swipe", "स्वाइप", "स्वीप", "नीचे", "निचे").any { cmd.contains(it) } -> "scroll_down"
+        listOf("back", "बैक", "पीछे", "वापस").any { cmd.contains(it) } -> "back"
+        listOf("tap", "click", "dabao", "dabaya", "टैप", "टेप", "क्लिक").any { cmd.contains(it) } -> "tap"
         else -> "tap"
     }
 
     private fun executeGesture(obj: org.json.JSONObject, friendly: String): String {
+        val type = obj.optString("type", "scroll_down").lowercase(Locale.ROOT)
+        // Home never needs Accessibility: always use the direct launcher intent.
+        if (type.contains("home")) return goHomeDirect().text
+
         val svc = UltronAccessibilityService.instance
         if (svc == null || !UltronAccessibilityService.isEnabled(context)) {
             try {
@@ -551,9 +586,8 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             } catch (e: Exception) {
                 Log.w(TAG, "Accessibility settings launch failed: ${e.message}")
             }
-            return "Accessibility OFF hai. Settings me 'Ultron Android Automation' ON karo, phir main scroll/tap/swipe kar dunga."
+            return "Accessibility OFF hai. Settings me 'Ultron Android Automation' ON karo, phir main scroll/tap/swipe/back kar dunga."
         }
-        val type = obj.optString("type", "scroll_down").lowercase(Locale.ROOT)
         val w = svc.screenWidth()
         val h = svc.screenHeight()
         val cx = (w * 0.5f).toInt()
@@ -568,7 +602,6 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                 type.contains("swipe_down") -> svc.doSwipe(cx, (h * 0.25f).toInt(), cx, (h * 0.75f).toInt())
                 type.contains("scroll") -> svc.doScroll("down")
                 type.contains("back") -> svc.doBack()
-                type.contains("home") -> svc.doHome()
                 type.contains("tap") || type.contains("click") -> svc.doTap(cx, cy)
                 else -> svc.doScroll("down")
             }
@@ -579,7 +612,6 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
         return if (ok) friendly.ifBlank {
             when {
                 type.contains("back") -> "Back kar diya."
-                type.contains("home") -> "Home par le gaya."
                 type.contains("tap") || type.contains("click") -> "Tap kar diya."
                 else -> "Ho gaya, $type kar diya."
             }
@@ -634,24 +666,29 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
 
     private fun extractYouTubeQuery(input: String): String =
         input.trim()
-            .replace(Regex("(?i)^(zara |please |mujhe |bhai |ultron |hey |ok )+"), "")
+            .replace(Regex("(?i)^(zara |ज़रा |जरा |please |प्लीज़ |प्लीज |mujhe |भाई |bhai |ultron |hey |ok )+"), "")
             .replace(Regex("(?i)\\b(on|youtube|par|pe|mein|me|for|search|karo|khojo|dikhao|sunao|chalao|chalu|play|player|kholo|khol|gaana|song|songs|music|video|videos)\\b"), " ")
+            .replace(Regex("(?i)(?:^|\\s)(यूट्यूब|यू\\s?ट्यूब|पर|पे|में|सर्च|खोजो|दिखाओ|सुनाओ|चलाओ|चालू|करो|खोलो|खोल|गाना|गने|गीत|सॉन्ग|म्यूज़िक|म्यूजिक|वीडियो|बजाओ|प्ले)(?=\\s|$)"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
 
     private fun extractAppName(input: String): String =
         input.trim()
-            .replace(Regex("(?i)^(zara |please |mujhe |mera |bhai |ultron )*"), "")
+            .replace(Regex("(?i)^(zara |ज़रा |जरा |please |प्लीज़ |mujhe |मुझे |mera |bhai |भाई |ultron )*"), "")
             .replace(Regex("(?i)\\b(khol do|kholo|khol|open|launch|start|chalu karo|chalao|karo)\\b"), " ")
+            .replace(Regex("(?i)(?:^|\\s)(खोल\\s?दो|खोलो|खोल|चालू\\s?करो|चलाओ|करो|ओपन)(?=\\s|$)"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
 
     private fun isExactOpenYouTube(cmd: String): Boolean {
         val c = cmd.trim()
         val exact = setOf(
-            "open youtube", "launch youtube", "start youtube",
+            "youtube", "open youtube", "launch youtube", "start youtube",
             "youtube open", "youtube kholo", "youtube khol do", "youtube chalu karo",
-            "youtube app kholo", "youtube app khol do"
+            "youtube app kholo", "youtube app khol do",
+            "यूट्यूब", "यू ट्यूब", "यूट्यूब खोलो", "यूट्यूब खोल दो", "यूट्यूब चालू करो",
+            "यूट्यूब चलाओ", "यूट्यूब खोल", "यूट्यूब ओपन", "यूट्यूब app खोलो",
+            "youtube खोलो", "youtube खोल दो"
         )
         return c in exact
     }
@@ -665,15 +702,21 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
         val conversational = listOf(
             "bola", "boli", "kya", "maine", "tera", "tere", "teri", "kyu", "kyun", "kyon",
             "q", "na", "nahi", "mat", "galat", "kyunki", "jab", "phir", "fir", "lekin",
-            "but", "why", "you", "your", "scroll", "dabao", "dabaya", "kaise", "dikha"
+            "but", "why", "you", "your", "scroll", "dabao", "dabaya", "kaise", "dikha",
+            "स्क्रॉल", "नीचे", "ऊपर", "स्वाइप", "टैप", "बैक", "पीछे", "होम", "क्यों", "क्या"
         )
         if (words.any { it in conversational }) return false
-        val explicit = listOf("play", "search", "gaana", "gana", "song", "music", "video")
+        val explicit = listOf(
+            "play", "search", "gaana", "gana", "song", "music", "video",
+            "गाना", "गने", "गीत", "वीडियो", "सॉन्ग", "म्यूज़िक", "म्यूजिक",
+            "बजाओ", "सुनाओ", "दिखाओ", "खोजो", "सर्च", "चलाओ", "प्ले"
+        )
         val hasExplicit = words.any { it in explicit }
         if (!hasExplicit) return false
-        val hasYoutube = words.contains("youtube") || words.contains("yt")
+        val hasYoutube = words.any { it == "youtube" || it == "yt" || it == "यूट्यूब" }
         // "play <song>" / "search <thing>" (short) or "play X on youtube" (short)
-        return hasExplicit && (!c.contains("youtube") || hasYoutube || c.startsWith("play ") || c.startsWith("search "))
+        return !c.contains("youtube", ignoreCase = true) && !c.contains("यूट्यूब") ||
+            hasYoutube || c.startsWith("play ") || c.startsWith("search ") || c.startsWith("प्ले ")
     }
 
     private fun cmdPercent(input: String): Int? {

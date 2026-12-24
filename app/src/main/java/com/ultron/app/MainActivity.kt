@@ -47,14 +47,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var avatarImage: ImageView
     private lateinit var avatarRing: FrameLayout
     private lateinit var avatarGlow: View
+    private lateinit var hudCore: UltronHudCoreView
+    private lateinit var hudBackdrop: UltronHudBackdropView
     private lateinit var micDockButton: FrameLayout
     private lateinit var micDockIcon: ImageView
 
-    private val bgColor = Color.parseColor("#07090F")
+    private val bgColor = Color.parseColor("#05070C")
     private val panelColor = Color.parseColor("#101522")
     private val panelStroke = Color.parseColor("#1E2A3D")
-    private val accent = Color.parseColor("#00E5FF")
-    private val accentPink = Color.parseColor("#FF4FD8")
+    private val accent = Color.parseColor("#00D4FF")
+    private val accentBlue = Color.parseColor("#0A84FF")
+    private val accentAmber = Color.parseColor("#FFB020")
     private val textMain = Color.parseColor("#EAF6FF")
     private val textMuted = Color.parseColor("#8A96A8")
 
@@ -116,6 +119,11 @@ class MainActivity : AppCompatActivity() {
                         listening -> setAvatarMode(Mode.LISTENING)
                         else -> if (!UltronTts.isSpeaking()) setAvatarMode(Mode.IDLE)
                     }
+                    // Reactive HUD heat for thinking/processing/transcribing states.
+                    if (::hudCore.isInitialized) {
+                        val processing = listOf("transcrib", "processing", "thinking", "speaking").any { status.contains(it, true) }
+                        hudCore.setHot(processing || UltronTts.isSpeaking())
+                    }
                     updateBadgesOnly()
                 }
             }
@@ -130,22 +138,34 @@ class MainActivity : AppCompatActivity() {
         window.statusBarColor = bgColor
         window.navigationBarColor = bgColor
 
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val root = FrameLayout(this).apply {
             setBackgroundColor(bgColor)
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            setPadding(dp(16), dp(14), dp(16), dp(14))
         }
 
-        root.addView(buildHeader())
-        root.addView(buildHero())
-        root.addView(buildChatArea(), LinearLayout.LayoutParams(
+        hudBackdrop = UltronHudBackdropView(this)
+        root.addView(hudBackdrop, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        content.addView(buildHeader())
+        content.addView(buildHero())
+        content.addView(buildChatArea(), LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         ))
-        root.addView(buildBottomDock())
+        content.addView(buildBottomDock())
+        root.addView(content, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
         setContentView(root)
 
         addSystemMessage("Systems online. 12 modules wired through CommandRouter.")
@@ -177,6 +197,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         stopAllAnimations()
+        if (::hudCore.isInitialized) hudCore.release()
         super.onDestroy()
     }
 
@@ -202,7 +223,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(accent)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             letterSpacing = 0.12f
-            setShadowLayer(dp(14).toFloat(), 0f, 0f, Color.parseColor("#8000E5FF"))
+            setShadowLayer(dp(14).toFloat(), 0f, 0f, Color.parseColor("#8000D4FF"))
         }
         val sub = TextView(this).apply {
             text = "V2  //  PERSONAL AI COMPANION"
@@ -237,24 +258,29 @@ class MainActivity : AppCompatActivity() {
             ).apply { topMargin = dp(4); bottomMargin = dp(8) }
         }
 
-        val avatarSize = dp(190)
+        val avatarSize = dp(178)
         avatarRing = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(avatarSize + dp(20), avatarSize + dp(20)).apply { gravity = Gravity.CENTER_HORIZONTAL }
+            layoutParams = LinearLayout.LayoutParams(avatarSize + dp(64), avatarSize + dp(64)).apply { gravity = Gravity.CENTER_HORIZONTAL }
             clipChildren = false
             clipToPadding = false
             setOnClickListener { toggleListening() }
         }
 
+        hudCore = UltronHudCoreView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(avatarSize + dp(64), avatarSize + dp(64), Gravity.CENTER)
+        }
+        avatarRing.addView(hudCore)
+
         avatarGlow = View(this).apply {
             layoutParams = FrameLayout.LayoutParams(avatarSize + dp(20), avatarSize + dp(20), Gravity.CENTER)
-            background = ringDrawable(accent, 4)
-            alpha = 0.45f
+            background = ringDrawable(accent, 3)
+            alpha = 0.35f
         }
         avatarRing.addView(avatarGlow)
 
         val avatarCard = FrameLayout(this).apply {
             layoutParams = FrameLayout.LayoutParams(avatarSize, avatarSize, Gravity.CENTER)
-            background = rounded(Color.parseColor("#0B121C"), (avatarSize / 2f), Color.parseColor("#1F6A86"), dp(2))
+            background = rounded(Color.parseColor("#081019"), (avatarSize / 2f), accentBlue, dp(2))
             clipToOutline = true
             elevation = dp(8).toFloat()
         }
@@ -470,7 +496,11 @@ class MainActivity : AppCompatActivity() {
             !mic -> "Mic permission needed — tap MIC badge"
             else -> "Tap avatar to listen"
         }
-        statusSubtitle.setTextColor(if (running || UltronTts.isSpeaking()) accent else textMain)
+        statusSubtitle.setTextColor(when {
+            UltronTts.isSpeaking() -> accentAmber
+            running -> accent
+            else -> textMain
+        })
         setAvatarMode(when {
             UltronTts.isSpeaking() -> Mode.SPEAKING
             running -> Mode.LISTENING
@@ -670,6 +700,7 @@ class MainActivity : AppCompatActivity() {
         }
         currentMode = mode
         stopAllAnimations()
+        if (::hudCore.isInitialized) hudCore.setHot(mode == Mode.SPEAKING)
         when (mode) {
             Mode.IDLE -> startIdleAnimation()
             Mode.LISTENING -> startListeningAnimation()
@@ -711,7 +742,7 @@ class MainActivity : AppCompatActivity() {
             duration = 900; repeatMode = ValueAnimator.REVERSE; repeatCount = ValueAnimator.INFINITE; interpolator = LinearInterpolator()
             addUpdateListener {
                 val t = it.animatedValue as Float
-                val c = blendColors(accent, accentPink, t)
+                val c = blendColors(accent, accentBlue, t)
                 avatarGlow.background = ringDrawable(c, 4 + (t * 2).toInt())
             }
             start()
@@ -721,7 +752,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startSpeakingAnimation() {
         avatarRing.translationY = 0f
-        avatarGlow.background = ringDrawable(accentPink, 4)
+        avatarGlow.background = ringDrawable(accentAmber, 4)
         val sx = ObjectAnimator.ofFloat(avatarImage, View.SCALE_X, 1.0f, 1.06f, 0.99f, 1.04f, 1.0f).apply {
             duration = 520; repeatCount = ValueAnimator.INFINITE; interpolator = LinearInterpolator()
         }
@@ -735,7 +766,7 @@ class MainActivity : AppCompatActivity() {
             duration = 520; repeatCount = ValueAnimator.INFINITE; interpolator = LinearInterpolator()
             addUpdateListener {
                 val t = (it.animatedValue as Float)
-                val c = blendColors(accentPink, accent, t)
+                val c = blendColors(accentAmber, Color.parseColor("#FF7A00"), t)
                 avatarGlow.background = ringDrawable(c, 4)
             }
             start()

@@ -35,7 +35,8 @@ class CommandRouter(private val context: Context) {
         val isAction: Boolean,
         val isPending: Boolean = false,
         val speak: Boolean = true,
-        val isCodeRequest: Boolean = false
+        val isCodeRequest: Boolean = false,
+        val isScreenReadRequest: Boolean = false
     )
 
     val appLauncher = AppLauncher(context)
@@ -92,6 +93,16 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             }
             return reply.ifBlank { "Code banane me issue aaya, phir se try karo na." }
         }
+        if (routed.isScreenReadRequest) {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            var reply = ""
+            handleReadScreen { reply = it.text; latch.countDown() }
+            try {
+                latch.await(35, java.util.concurrent.TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+            }
+            return reply.ifBlank { "Screen par abhi koi text nahi mila." }
+        }
         if (!routed.isPending) return routed.text.ifBlank { "Bhai, kuch aur bolo na?" }
         val latch = java.util.concurrent.CountDownLatch(1)
         var reply = ""
@@ -110,6 +121,10 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
         val routed = route(rawInput)
         if (routed.isCodeRequest) {
             handleCodingRequest(rawInput.trim(), onFinal)
+            return
+        }
+        if (routed.isScreenReadRequest) {
+            handleReadScreen(onFinal)
             return
         }
         // Device actions execute directly; everything else goes to the AI companion brain.
@@ -133,6 +148,18 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
         if (cmd.isEmpty()) return RouteResult("Kuch bolo na, main sun raha hoon.", isAction = false)
 
         return when {
+            // Feature #4: wake word toggle + combo routines
+            isWakeWordOnCommand(cmd) -> {
+                Prefs.setWakeWordEnabled(context, true)
+                RouteResult("Wake word ON! Ab main sirf 'Ultron' bulaoge to sununga.", isAction = true)
+            }
+            isWakeWordOffCommand(cmd) -> {
+                Prefs.setWakeWordEnabled(context, false)
+                RouteResult("Wake word OFF! Ab main normal mode me sun raha hoon.", isAction = true)
+            }
+            isGamingModeCommand(cmd) -> handleGamingMode()
+            isGoodNightCommand(cmd) -> handleGoodNight()
+
             // Feature #3: smart memory, quick notes, local coding agent
             isSmartMemorySaveCommand(cmd) -> handleSmartMemorySave(original)
             isMemoryListCommand(cmd) -> handleSmartMemoryList()
@@ -199,6 +226,10 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
 
             // 1) Direct Home intent — no Accessibility permission needed.
             isHomeCommand(cmd) -> goHomeDirect()
+
+            // Feature #4: auto-tap by text + screen reader (before generic center-tap gestures)
+            isReadScreenCommand(cmd) -> RouteResult("", isAction = false, isPending = true, isScreenReadRequest = true)
+            isAutoTapCommand(cmd) -> handleAutoTap(cmd, original)
 
             // Accessibility gestures: scroll / swipe / tap / click / back
             isGestureCommand(cmd) -> {
@@ -357,7 +388,8 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             "screenshot", "lock screen", "आवाज़", "ब्राइटनेस", "बैटरी", "स्क्रीनशॉट", "स्क्रीन लॉक",
             "call ", "whatsapp", "pause", "next song", "previous song", "कॉल", "व्हाट्सएप", "अलार्म", "टाइमर",
             "yaad rakh", "kya yaad", "my memories", "memory clear", "note save", "save note", "show notes",
-            "mere notes", "notes clear", "website bana", "script bana", "code likho", "याद रख", "नोट", "वेबसाइट"
+            "mere notes", "notes clear", "website bana", "script bana", "code likho", "याद रख", "नोट", "वेबसाइट",
+            "wake word", "gaming mode", "good night", "read screen", "dabao", "गेमिंग मोड", "गुड नाइट", "स्क्रीन पढ़ो", "दबाओ"
         )
         return actionHints.any { cmd.contains(it) }
     }
@@ -823,6 +855,147 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
         } catch (e: Exception) {
             Log.w(TAG, "Media key dispatch failed: ${e.message}")
             RouteResult("Media control abhi nahi ho paya, phir se try karo na.", isAction = true)
+        }
+    }
+
+    // ---- Feature #4: wake word toggles, auto-tap by text, screen reader, combo routines ----
+
+    private fun isWakeWordOnCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        return listOf(
+            "wake word on", "wake word enable", "enable wake word", "sirf ultron par suno",
+            "सिर्फ अल्ट्रॉन पर सुनो", "वेक वर्ड ऑन", "वेक वर्ड चालू"
+        ).any { c.contains(it) }
+    }
+
+    private fun isWakeWordOffCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        return listOf(
+            "wake word off", "wake word disable", "disable wake word", "normal mode",
+            "सामान्य मोड", "नॉर्मल मोड", "वेक वर्ड ऑफ", "वेक वर्ड बंद"
+        ).any { c.contains(it) }
+    }
+
+    private fun isGamingModeCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        return c.contains("gaming mode") || c.contains("गेमिंग मोड")
+    }
+
+    private fun handleGamingMode(): RouteResult {
+        deviceController.setVolume(85)
+        if (Settings.System.canWrite(context)) {
+            try {
+                Settings.System.putInt(
+                    context.contentResolver,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+                )
+                Settings.System.putInt(
+                    context.contentResolver,
+                    Settings.System.SCREEN_BRIGHTNESS,
+                    (0.85f * 255).toInt()
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Gaming mode brightness failed: ${e.message}")
+            }
+        }
+        val launched = try {
+            val intent = context.packageManager.getLaunchIntentForPackage("com.pubg.imobile")
+            if (intent != null) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+                true
+            } else false
+        } catch (e: Exception) {
+            Log.w(TAG, "BGMI direct launch failed: ${e.message}")
+            false
+        }
+        if (!launched) appLauncher.openApp("battlegrounds")
+        return RouteResult("Gaming mode ON! BGMI khol raha hoon.", isAction = true)
+    }
+
+    private fun isGoodNightCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        return c.contains("good night") || c.contains("गुड नाइट") || c.contains("गुडनाइट") ||
+            c.contains("शुभ रात्रि") || c.contains("shubh ratri")
+    }
+
+    private fun handleGoodNight(): RouteResult {
+        deviceController.torchOff()
+        deviceController.setVolume(15)
+        return RouteResult("Good night bhai, rest karo!", isAction = true)
+    }
+
+    private fun extractAutoTapTarget(cmd: String, original: String): String? {
+        val c = cmd.trim()
+        val orig = original.trim()
+        if (c.startsWith("click ") || c.startsWith("tap ")) {
+            return orig.substringAfter(' ').trim()
+                .replace(Regex("(?i)\\s*(button|बटन|par|pe|per|pai|dabao|kar|karo|click|tap| करो| दबाओ)\\s*$"), "")
+                .replace(Regex("(बटन|पर|पे|करो|दबाओ|दबाइए)\\s*$"), " ")
+                .replace(Regex("\\s+"), " ").trim().ifBlank { null }
+        }
+        val suffixes = listOf(" dabao", " दबाओ", " dabayen", " दबाइए", " dabao na", " click karo", " tap karo")
+        for (s in suffixes) {
+            if (c.endsWith(s)) {
+                return orig.removeSuffix(s).trim()
+                    .replace(Regex("(?i)^(zara |ज़रा |जरा |please |प्लीज़ |प्लीज )+"), "")
+                    .replace(Regex("\\s+(button|बटन)$", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("\\s+"), " ").trim().ifBlank { null }
+            }
+        }
+        return null
+    }
+
+    private fun isAutoTapCommand(cmd: String): Boolean = extractAutoTapTarget(cmd, cmd) != null
+
+    private fun handleAutoTap(cmd: String, original: String): RouteResult {
+        val target = extractAutoTapTarget(cmd, original) ?: return RouteResult("Kya dabana hai, batao na?", isAction = true)
+        val svc = UltronAccessibilityService.instance
+        if (svc == null || !UltronAccessibilityService.isEnabled(context)) {
+            return RouteResult(openAccessibilitySettingsFor("text par tap"), isAction = true)
+        }
+        val ok = try { svc.clickNodeByText(target) } catch (e: Exception) {
+            Log.w(TAG, "Auto-tap by text failed: ${e.message}")
+            false
+        }
+        return RouteResult(
+            if (ok) "Lo, '$target' par tap kar diya."
+            else "'$target' wala button screen par nahi mila, phir se try karo na.",
+            isAction = true
+        )
+    }
+
+    private fun isReadScreenCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        return listOf(
+            "read screen", "screen padho", "screen padho na", "screen read karo", "screen reader",
+            "kya screen par hai", "screen par kya hai",
+            "स्क्रीन पढ़ो", "स्क्रीन पढ़िए", "स्क्रीन पढ़ना", "स्क्रीन पर क्या है", "स्क्रीन रीड"
+        ).any { c.contains(it) }
+    }
+
+    private fun handleReadScreen(onFinal: (RouteResult) -> Unit) {
+        val svc = UltronAccessibilityService.instance
+        if (svc == null || !UltronAccessibilityService.isEnabled(context)) {
+            onFinal(RouteResult(openAccessibilitySettingsFor("screen read"), isAction = true))
+            return
+        }
+        val text = try { svc.readScreenText() } catch (e: Exception) {
+            Log.w(TAG, "Screen read failed: ${e.message}")
+            ""
+        }
+        if (text.isBlank()) {
+            onFinal(RouteResult("Screen par abhi koi text nahi mila.", isAction = true))
+            return
+        }
+        if (text.length <= 220) {
+            onFinal(RouteResult(text, isAction = true))
+            return
+        }
+        fetchCompanionReply("Summarize this phone screen in 2 short Hinglish lines only, no extra text:\n\n$text") { summary ->
+            val safe = summary.trim().ifBlank { text.take(220) }
+            onFinal(RouteResult(safe, isAction = true))
         }
     }
 
@@ -1422,6 +1595,8 @@ Commands:
 - yaad rakhna <fact> / kya yaad hai / memory clear
 - note save karo <text> / mere notes dikhao / notes clear karo
 - html website bana do / python script banao / code likho (Downloads/Ultron me save)
+- wake word on / wake word off, gaming mode, good night
+- click <text> / <text> dabao, read screen
 - list files / search file <name>
 - generate image <prompt>
 

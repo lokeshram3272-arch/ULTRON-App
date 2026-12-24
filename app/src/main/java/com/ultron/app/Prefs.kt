@@ -7,6 +7,7 @@ object Prefs {
     private const val KEY_VOICE_FEMALE = "voice_female"
     private const val KEY_MEMORY = "ultron_memory"
     private const val KEY_MODE = "ultron_mode"
+    private const val KEY_WAKE_WORD = "wake_word_enabled"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -42,6 +43,14 @@ object Prefs {
 
     fun setMemory(context: Context, value: String) {
         prefs(context).edit().putString(KEY_MEMORY, value.trim().take(2000)).apply()
+    }
+
+    /** Optional wake-word gate for background voice; OFF by default to preserve existing behavior. */
+    fun isWakeWordEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_WAKE_WORD, false)
+
+    fun setWakeWordEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_WAKE_WORD, enabled).apply()
     }
 
     fun getMode(context: Context): String =

@@ -23,6 +23,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
@@ -502,21 +503,55 @@ class UltronVoiceService : Service() {
         }
     }
 
+    private fun isWakeToggleTranscript(text: String): Boolean {
+        val c = " ${text.trim().lowercase(Locale.ROOT)} "
+        return listOf(
+            "wake word on", "wake word off", "wake word enable", "wake word disable",
+            "sirf ultron par suno", "normal mode", "वेक वर्ड ऑन", "वेक वर्ड ऑफ",
+            "सिर्फ अल्ट्रॉन पर सुनो", "सामान्य मोड"
+        ).any { c.contains(it) }
+    }
+
+    /** Returns null when the wake-word gate is ON but no wake phrase is present. */
+    private fun stripWakePhrase(text: String): String? {
+        val c = text.trim()
+        val hasWake = Regex("(?i)(?:hey\\s+)?ultron|हे\\s*अल्ट्रॉन|अल्ट्रॉन|अल्ट्रान").containsMatchIn(c)
+        if (!hasWake) return null
+        if (isWakeToggleTranscript(c)) return c
+        val cleaned = c.replace(Regex("(?i)\\b(?:hey\\s+)?ultron\\b"), " ")
+            .replace(Regex("(?:हे\\s*)?(?:अल्ट्रॉन|अल्ट्रान)"), " ")
+            .replace(Regex("\\s*[,:.!]+\\s*"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return cleaned.ifBlank { c }
+    }
+
     private fun handleCommand(command: String) {
         if (isManuallyStopped) return
-        Log.i(TAG, "Command: $command")
-        updateNotification("Command: ${command.take(60)}")
-        broadcastState(listening = true, status = "Processing...", heard = command)
+        val heard = command.trim()
+        val wakeEnabled = Prefs.isWakeWordEnabled(applicationContext)
+        val forwarded = if (wakeEnabled && !isWakeToggleTranscript(heard)) {
+            val stripped = stripWakePhrase(heard)
+            if (stripped == null) {
+                Log.i(TAG, "Wake word filter: ignored '$heard'")
+                broadcastState(listening = shouldListen.get() && !isMuted, status = "Waiting for 'Ultron'...", heard = "")
+                return
+            }
+            stripped
+        } else heard
+        Log.i(TAG, "Command: $forwarded")
+        updateNotification("Command: ${forwarded.take(60)}")
+        broadcastState(listening = true, status = "Processing...", heard = heard)
 
         // Smart hybrid brain (action or friendly chat). Async for chat replies.
-        router.handleUserMessage(command) { result ->
+        router.handleUserMessage(forwarded) { result ->
             val finalText = result.text.ifBlank { "Main yahin hoon, batao na." }
             Log.i(TAG, "Result: $finalText")
             updateNotification(finalText.take(100))
 
             // Speak reply out loud (works even if UI not visible)
             if (result.speak && !isManuallyStopped) {
-                broadcastState(listening = shouldListen.get() && !isMuted, status = "Speaking...", heard = command)
+                broadcastState(listening = shouldListen.get() && !isMuted, status = "Speaking...", heard = heard)
                 UltronTts.speak(applicationContext, finalText) {
                     if (!isManuallyStopped && shouldListen.get() && !isMuted) {
                         broadcastState(listening = true, status = "Listening...", heard = "")
@@ -526,13 +561,13 @@ class UltronVoiceService : Service() {
                     }
                 }
             } else {
-                broadcastState(listening = shouldListen.get() && !isMuted, status = finalText.take(80), heard = command)
+                broadcastState(listening = shouldListen.get() && !isMuted, status = finalText.take(80), heard = heard)
             }
 
             // Broadcast result to UI (MainActivity can listen). Mark as spoken so UI won't double-speak.
             val b = Intent(ACTION_COMMAND_RESULT).apply {
                 setPackage(packageName)
-                putExtra(EXTRA_COMMAND, command)
+                putExtra(EXTRA_COMMAND, forwarded)
                 putExtra(EXTRA_RESULT, finalText)
                 putExtra(EXTRA_SPOKEN, result.speak)
             }

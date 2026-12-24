@@ -155,9 +155,9 @@ class UltronAccessibilityService : AccessibilityService() {
         return doTap(x, y)
     }
 
-    fun clickNodeByText(query: String, occurrence: Int = 0): Boolean {
+    fun clickNodeByText(targetText: String, occurrence: Int = 0): Boolean {
         guard("tap_text")?.let { return false }
-        val q = query.trim().lowercase(Locale.getDefault())
+        val q = targetText.trim().lowercase(Locale.getDefault())
         if (q.isEmpty()) return false
         val root = rootInActiveWindow ?: return false
         val nodes = ArrayList<AccessibilityNodeInfo>()
@@ -202,6 +202,29 @@ class UltronAccessibilityService : AccessibilityService() {
         if (best != null) return performClickSafe(best)
         // fallback: tap upper-middle content area (common YouTube results position)
         return doTap((screenWidth() * 0.5f).toInt(), (screenHeight() * 0.42f).toInt())
+    }
+
+    /** Visible non-empty screen text, capped around 600 chars, for voice screen reading. */
+    fun readScreenText(maxChars: Int = 600): String {
+        val root = rootInActiveWindow ?: return ""
+        val pkg = root.packageName?.toString().orEmpty()
+        if (isBlockedPackage(pkg)) return ""
+        val nodes = ArrayList<AccessibilityNodeInfo>()
+        collectNodes(root, nodes, 400)
+        val seen = HashSet<String>()
+        val sb = StringBuilder()
+        for (node in nodes) {
+            val text = listOfNotNull(node.text?.toString(), node.contentDescription?.toString())
+                .map { it.replace('\n', ' ').replace(Regex("\\s+"), " ").trim() }
+                .firstOrNull { it.isNotEmpty() } ?: continue
+            val key = text.lowercase(Locale.getDefault())
+            if (!seen.add(key)) continue
+            if (sb.isNotEmpty()) sb.append(". ")
+            sb.append(text.take(120))
+            if (sb.length >= maxChars) break
+        }
+        val out = sb.toString().trim()
+        return if (out.length > maxChars) out.take(maxChars).trimEnd() + "..." else out
     }
 
     fun doTypeText(text: String): Boolean {

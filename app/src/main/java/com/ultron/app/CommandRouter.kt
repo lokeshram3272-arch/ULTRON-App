@@ -1,14 +1,18 @@
 package com.ultron.app
 
+import android.Manifest
 import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
+import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
+import android.view.KeyEvent
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -51,6 +55,10 @@ When the user asks to perform an action, reply with ONLY a JSON object (no markd
 - Open Settings/WiFi/Network: {"action":"settings","target":"wifi|bluetooth|network|main","reply":"..."}
 - Swipe/Scroll/Tap/Screenshot/Lock: {"action":"gesture","type":"scroll_down|scroll_up|swipe_left|swipe_right|tap|back|home|screenshot|lock_screen","reply":"..."}
 - Battery/Time/Date: {"action":"system_info","type":"battery|time|date","reply":"..."}
+- Alarm/Timer: {"action":"alarm","hour":6,"minute":30,"message":"...","reply":"..."} or {"action":"timer","seconds":300,"reply":"..."}
+- Call: {"action":"call","number":"<phone digits or contact name>","reply":"..."}
+- WhatsApp message: {"action":"whatsapp","phone":"<digits with country code>","message":"<text>","reply":"..."}
+- Media play/pause/next/previous: {"action":"media","control":"play|pause|next|previous","reply":"..."}
 - Coding/Website/App request: {"action":"code","prompt":"<user request>","reply":"..."}
 If the user is asking to play/search something on YouTube, extract ONLY the clean search query (e.g. `Tamil song`, NOT the whole sentence!) and return {"action":"youtube_search","query":"Tamil song","reply":"<short friendly Hindi/Hinglish reply>"}. If the user is complaining, scolding, or just chatting, DO NOT open YouTube — reply normally and politely in 1-2 short Hindi/Hinglish sentences.
 For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly Hindi/Hinglish sentences.
@@ -130,6 +138,7 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             isBrightnessCommand(cmd) -> handleBrightnessCommand(cmd)
             isSystemInfoCommand(cmd) -> handleSystemInfoCommand(cmd)
             isScreenGlobalCommand(cmd) -> handleScreenGlobalCommand(cmd)
+            isMediaControlCommand(cmd) -> handleMediaControl(cmd)
 
             // Settings / WiFi / Network / Bluetooth
             cmd.contains("setting") || cmd.contains("wifi") || cmd.contains("network") ||
@@ -219,7 +228,9 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                 else RouteResult(freeMediaModels.generateVideo(FreeMediaModels.VideoRequest(prompt = prompt)), isAction = true)
             }
 
-            // 6) Call/SMS helper
+            // 6) Call/SMS helper + quick call + WhatsApp direct message
+            isWhatsAppMessageCommand(cmd) -> handleWhatsAppMessage(original)
+            isCallCommand(cmd) -> handleCallCommand(cmd, original)
             cmd.startsWith("reply suggestion ") -> RouteResult(callHandler.suggestReply(original.substringAfter("reply suggestion ", "").trim()), isAction = true)
             cmd == "last call" -> {
                 val e = callHandler.getLastCallEvent()
@@ -277,22 +288,8 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                         onFailure = { RouteResult("Python template nahi bana: ${it.message}", isAction = true) })
             }
 
-            // 12) Meeting/alarm
-            cmd.startsWith("set alarm ") -> {
-                val payload = original.substringAfter("set alarm ", "").trim()
-                val time = payload.takeWhile { it.isDigit() || it == ':' }
-                val msg = payload.removePrefix(time).trim().ifBlank { "Ultron reminder" }
-                val parts = time.split(":")
-                val h = parts.getOrNull(0)?.toIntOrNull()
-                val m = parts.getOrNull(1)?.toIntOrNull()
-                if (h == null || m == null) RouteResult("Format aise bolo: set alarm 07:30 Wake up", isAction = true)
-                else RouteResult(friendlyAction(meetingManager.setAlarm(h, m, msg), "Theek hai, alarm ${"%02d:%02d".format(h,m)} ke liye set kar diya."), isAction = true)
-            }
-            cmd.startsWith("set timer ") -> {
-                val secs = cmd.removePrefix("set timer ").filter { it.isDigit() }.toIntOrNull()
-                if (secs == null) RouteResult("Timer seconds me batao, jaise set timer 60.", isAction = true)
-                else RouteResult(friendlyAction(meetingManager.setTimer(secs), "Done, ${secs} second ka timer laga diya."), isAction = true)
-            }
+            // 12) Meeting/alarm/timer (Hindi + Hinglish + English)
+            isAlarmCommand(cmd) || isTimerCommand(cmd) -> handleAlarmOrTimer(cmd, original)
             cmd.startsWith("create meeting ") -> {
                 val title = original.substringAfter("create meeting ", "").trim().ifBlank { "Ultron Meeting" }
                 RouteResult(friendlyAction(meetingManager.openCalendarInsert(title), "Theek hai, meeting '$title' ka calendar page khol diya."), isAction = true)
@@ -322,7 +319,8 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             "last call", "last notification", "reply suggestion", "create website", "create python",
             "code ", "स्क्रॉल", "स्वाइप", "टैप", "बैक", "पीछे", "होम", "टॉर्च", "यूट्यूब",
             "खोलो", "खोल दो", "चालू करो", "बजाओ", "volume", "brightness", "battery",
-            "screenshot", "lock screen", "आवाज़", "ब्राइटनेस", "बैटरी", "स्क्रीनशॉट", "स्क्रीन लॉक"
+            "screenshot", "lock screen", "आवाज़", "ब्राइटनेस", "बैटरी", "स्क्रीनशॉट", "स्क्रीन लॉक",
+            "call ", "whatsapp", "pause", "next song", "previous song", "कॉल", "व्हाट्सएप", "अलार्म", "टाइमर"
         )
         return actionHints.any { cmd.contains(it) }
     }
@@ -435,6 +433,34 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                 if (openSettingsTarget(target)) friendly.ifBlank { "Lo, $target settings khol di." }
                 else "Settings kholne me problem aayi."
             }
+            "alarm" -> {
+                val h = obj.optInt("hour", -1)
+                val m = obj.optInt("minute", 0)
+                if (h !in 0..23 || m !in 0..59) "Alarm ka time batao na."
+                else {
+                    val label = obj.optString("message", "Ultron alarm").ifBlank { "Ultron alarm" }
+                    val r = meetingManager.setAlarm(h, m, label)
+                    friendlyAction(r, friendly.ifBlank { "Theek hai, ${"%02d:%02d".format(h, m)} par alarm laga diya." })
+                }
+            }
+            "timer" -> {
+                val secs = obj.optInt("seconds", obj.optInt("value", -1))
+                if (secs < 1) "Timer ka time seconds me batao na."
+                else friendlyAction(
+                    meetingManager.setTimer(secs, obj.optString("message", "Ultron timer").ifBlank { "Ultron timer" }),
+                    friendly.ifBlank { "Done, $secs second ka timer laga diya." }
+                )
+            }
+            "call" -> {
+                val target = obj.optString("number", "").ifBlank { obj.optString("name", "") }
+                if (target.isBlank()) "Kisko call karna hai, batao na?"
+                else handleCallCommand("call $target", "call $target").text
+            }
+            "whatsapp" -> {
+                val msg = obj.optString("message", "").ifBlank { "Hi" }
+                launchWhatsAppMessage(obj.optString("phone", ""), msg, obj.optString("name", "")).text
+            }
+            "media" -> handleMediaControl(obj.optString("control", "play_pause")).text
             "gesture" -> executeGesture(obj, friendly)
             "screenshot" -> executeGlobalAction("screenshot", friendly.ifBlank { "Screenshot le liya." })
             "lock_screen" -> executeGlobalAction("lock_screen", friendly.ifBlank { "Phone lock kar diya." })
@@ -511,6 +537,255 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
         } catch (e: Exception) {
             Log.w(TAG, "Settings launch failed ($target): ${e.message}")
             false
+        }
+    }
+
+    // ---- Feature #2: alarm/timer, quick call, WhatsApp message, media playback ----
+
+    private val NUMBER_WORDS = mapOf(
+        "ek" to 1, "एक" to 1, "do" to 2, "दो" to 2, "teen" to 3, "तीन" to 3,
+        "char" to 4, "चार" to 4, "paanch" to 5, "पाँच" to 5, "पांच" to 5, "five" to 5,
+        "chhe" to 6, "छह" to 6, "six" to 6, "saat" to 7, "सात" to 7, "seven" to 7,
+        "aath" to 8, "आठ" to 8, "eight" to 8, "nau" to 9, "नौ" to 9, "nine" to 9,
+        "das" to 10, "दस" to 10, "ten" to 10, "pandrah" to 15, "पंद्रह" to 15,
+        "bees" to 20, "बीस" to 20, "twenty" to 20, "tis" to 30, "तीस" to 30,
+        "thirty" to 30, "chalis" to 40, "चालीस" to 40, "forty" to 40,
+        "pachas" to 50, "पचास" to 50, "fifty" to 50, "sixty" to 60, "साठ" to 60
+    )
+
+    private fun normalizeDigits(raw: String): String {
+        var s = raw.map { ch ->
+            if (ch in '\u0966'..'\u096F') ('0'.code + (ch - '\u0966')).toChar() else ch
+        }.joinToString("")
+        val pattern = Regex(
+            "(?<![a-z0-9])(" + NUMBER_WORDS.keys.joinToString("|") + ")(?![a-z0-9])",
+            RegexOption.IGNORE_CASE
+        )
+        s = pattern.replace(s) { m -> NUMBER_WORDS[m.value.lowercase(Locale.ROOT)]?.toString() ?: m.value }
+        return s.replace(Regex("\\s+"), " ")
+    }
+
+    private fun isAlarmCommand(cmd: String): Boolean =
+        cmd.contains("alarm") || cmd.contains("अलार्म") ||
+            Regex("\\b(baje|bajne|o'clock)\\b").containsMatchIn(" $cmd ") || cmd.contains("बजे")
+
+    private fun isTimerCommand(cmd: String): Boolean =
+        cmd.contains("timer") || cmd.contains("टाइमर") || cmd.contains("टैमर")
+
+    private fun handleAlarmOrTimer(cmd: String, original: String): RouteResult =
+        if (isTimerCommand(cmd)) handleTimerCommand(original) else handleAlarmCommand(original)
+
+    private fun handleTimerCommand(original: String): RouteResult {
+        val norm = normalizeDigits(original)
+        val padded = " $norm "
+        val unitSeconds = when {
+            listOf("hour", "hours", "घंटा", "घंटे").any { padded.contains(it) } -> 3600
+            listOf("minute", "minutes", "min", "mins", "मिनट", "मिनटों", "मिन्ट").any { padded.contains(it) } -> 60
+            else -> 1
+        }
+        val unitName = if (unitSeconds == 3600) "hour" else if (unitSeconds == 60) "minute" else "second"
+        val num = Regex("(\\d{1,4})").find(norm)?.groupValues?.get(1)?.toIntOrNull()
+        val secs = if (num == null) null else (num * unitSeconds).coerceIn(1, 86400)
+        if (secs == null || num == null) {
+            return RouteResult("Timer ka time batao, jaise '10 minute ka timer lagao'.", isAction = true)
+        }
+        val label = norm
+            .replace(Regex("(?i)\\b(set|timer|for|lagao|laga|karo|minute|minutes|min|mins|second|seconds|sec|hour|hours)\\b"), " ")
+            .replace(Regex("(टाइमर|लगाओ|लगाना|करो|मिनट|मिनटों|मिन्ट|सेकंड|सेकंड्स|घंटा|घंटे|का|के|की)"), " ")
+            .replace(Regex("\\d+"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+            .ifBlank { "Ultron timer" }
+        val friendly = "Done, $num $unitName${if (num > 1) "s" else ""} ka timer laga diya."
+        return RouteResult(friendlyAction(meetingManager.setTimer(secs, label), friendly), isAction = true)
+    }
+
+    private fun handleAlarmCommand(original: String): RouteResult {
+        val norm = normalizeDigits(original)
+        val padded = " $norm "
+        val amPm = Regex("\\b(am|pm)\\b", RegexOption.IGNORE_CASE).find(norm)?.groupValues?.get(1)?.lowercase(Locale.ROOT)
+        val evening = listOf("pm", "रात", "शाम", "साँध्य", "सांध्य", "evening", "night").any { padded.contains(it) }
+        val morning = listOf("am", "सुबह", "subah", "morning").any { padded.contains(it) }
+
+        var hour: Int? = null
+        var minute = 0
+        var timeToken = ""
+        val colon = Regex("(\\d{1,2})\\s*[:.]\\s*(\\d{2})").find(norm)
+        val baje = Regex("(\\d{1,2})\\s*(?:baje|बजे|बजता|o'clock)", RegexOption.IGNORE_CASE).find(norm)
+        if (colon != null) {
+            hour = colon.groupValues[1].toIntOrNull()
+            minute = colon.groupValues[2].toIntOrNull() ?: 0
+            timeToken = colon.value
+        } else if (baje != null) {
+            hour = baje.groupValues[1].toIntOrNull()
+            timeToken = baje.value
+            val extraMin = Regex("(?:baje|बजे)\\s*(\\d{1,2})\\s*(?:minute|min|मिनट|मिन्ट)", RegexOption.IGNORE_CASE).find(norm)
+            if (extraMin != null) minute = extraMin.groupValues[1].toIntOrNull() ?: 0
+        } else {
+            val bare = Regex("(?:alarm|अलार्म|set|for)\\s*(?:for\\s*)?(\\d{1,2})\\b", RegexOption.IGNORE_CASE).find(norm)
+            hour = bare?.groupValues?.get(1)?.toIntOrNull()
+            if (bare != null) timeToken = bare.value
+        }
+        if (hour == null || hour !in 0..23 || minute !in 0..59) {
+            return RouteResult("Alarm ka time batao, jaise 'subah 6 baje ka alarm lagao'.", isAction = true)
+        }
+        if (hour in 1..11 && (amPm == "pm" || (amPm == null && evening))) hour += 12
+        if (hour == 12 && (amPm == "am" || (amPm == null && morning))) hour = 0
+
+        val label = (if (timeToken.isNotBlank()) norm.substringAfter(timeToken, "") else "")
+            .replace(Regex("(?i)\\b(ka|ke|ki|alarm|lagao|laga|karo|set|for|baje|am|pm)\\b"), " ")
+            .replace(Regex("(अलार्म|लगाओ|लगाना|करो|बजे|का|के|की|सुबह|रात|शाम|समय)"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+            .ifBlank { "Ultron alarm" }
+        val raw = meetingManager.setAlarm(hour, minute, label)
+        return RouteResult(friendlyAction(raw, "Theek hai, ${"%02d:%02d".format(hour, minute)} par alarm laga diya."), isAction = true)
+    }
+
+    private fun isCallCommand(cmd: String): Boolean {
+        val padded = " $cmd "
+        return padded.contains("call ") || padded.contains(" call") ||
+            listOf("कॉल", "क़ॉल", "फोन", "फ़ोन", "dial").any { cmd.contains(it) }
+    }
+
+    private fun handleCallCommand(cmd: String, original: String): RouteResult {
+        val norm = normalizeDigits(original)
+        val phone = extractPhoneNumber(norm)
+        if (phone != null) {
+            return launchDialer(phone, "Lo, $phone ka dialer khol diya — call button dabao.")
+        }
+        val name = original
+            .replace(Regex("(?i)\\b(call|karo|lagao|laga|to|dial|phone|please|mujhe)\\b"), " ")
+            .replace(Regex("(कॉल|क़ॉल|फोन|फ़ोन|करो|लगाओ|लगाना|को|मुझे|प्लीज़|प्लीज)"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+        val number = if (name.isNotBlank()) lookupContactNumber(name) else null
+        val reply = if (number != null) "Lo, $name ka dialer khol diya — call button dabao."
+        else "Number ya contact ka naam batao, main dialer khol dunga."
+        return launchDialer(number ?: "", reply)
+    }
+
+    private fun launchDialer(number: String, reply: String): RouteResult {
+        return try {
+            val uri = Uri.parse("tel:" + number.filter { it.isDigit() || it == '+' })
+            context.startActivity(Intent(Intent.ACTION_DIAL, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+            RouteResult(reply, isAction = true)
+        } catch (e: Exception) {
+            Log.w(TAG, "Dialer launch failed: ${e.message}")
+            RouteResult("Dialer kholne me issue aaya, phir se try karo na.", isAction = true)
+        }
+    }
+
+    private fun extractPhoneNumber(input: String): String? {
+        for (m in Regex("(?:\\+?\\d[\\d\\s\\-()]{6,22})").findAll(input)) {
+            val digits = m.value.filter { it.isDigit() }
+            if (digits.length in 7..15) return digits
+        }
+        return null
+    }
+
+    private fun lookupContactNumber(name: String): String? {
+        if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return null
+        return try {
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
+                arrayOf("%$name%"),
+                null
+            )?.use { c ->
+                if (c.moveToFirst()) c.getString(0)?.filter { it.isDigit() || it == '+' }?.ifBlank { null }
+                else null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Contact lookup failed: ${e.message}")
+            null
+        }
+    }
+
+    private fun isWhatsAppMessageCommand(cmd: String): Boolean {
+        val hasApp = listOf("whatsapp", "व्हाट्सएप", "वाट्सएप", "wp").any { cmd.contains(it) }
+        val hasSend = listOf("message", "msg", "bhejo", "भेजो", "send", "भेज", "text").any { cmd.contains(it) }
+        return hasApp && hasSend
+    }
+
+    private fun handleWhatsAppMessage(original: String): RouteResult {
+        val stripped = original
+            .replace(Regex("(?i)^\\s*(send\\s+)?(whatsapp|व्हाट्सएप|वाट्सएप|wp)\\s+(par|to|pe|per|mein|me)?\\s*"), " ")
+            .replace(Regex("(?i)\\b(ko|message|msg|bhejo|bhej|send|text|kar|karo|lagao)\\b"), " ")
+            .replace(Regex("(को|मैसेज|संदेश|भेजो|भेज|करो|करें|पर|पे| में|मे)"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+        val phoneRaw = extractPhoneNumber(normalizeDigits(stripped))
+        val msg = stripped.replace(Regex("(?:\\+?\\d[\\d\\s\\-()]{6,22})"), " ")
+            .replace(Regex("\\s+"), " ").trim().ifBlank { "Hi" }
+        return launchWhatsAppMessage(phoneRaw.orEmpty(), msg, "")
+    }
+
+    private fun launchWhatsAppMessage(phone: String, message: String, contactName: String): RouteResult {
+        var number = phone.filter { it.isDigit() }
+        if (number.length == 10) number = "91$number"
+        val url = if (number.isNotBlank())
+            "https://api.whatsapp.com/send?phone=$number&text=${Uri.encode(message)}"
+        else "https://api.whatsapp.com/send?text=${Uri.encode(message)}"
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            setPackage("com.whatsapp")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val ok = try {
+            context.startActivity(intent)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "WhatsApp package launch failed, retrying chooser: ${e.message}")
+            try {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+                true
+            } catch (e2: Exception) {
+                Log.w(TAG, "WhatsApp launch failed: ${e2.message}")
+                false
+            }
+        }
+        val who = contactName.ifBlank { number }
+        val reply = if (number.isNotBlank()) "Lo, WhatsApp par $who ko message ready hai — bhejne ke liye tap karo."
+        else "Number nahi mila, WhatsApp me contact select karke message bhejo."
+        return if (ok) RouteResult(reply, isAction = true)
+        else RouteResult("WhatsApp kholne me issue aaya, phir se try karo na.", isAction = true)
+    }
+
+    private fun isMediaControlCommand(cmd: String): Boolean {
+        val c = cmd.trim()
+        return c in setOf(
+            "play", "pause", "resume", "next", "previous", "play music", "pause music",
+            "gaana roko", "gaana chalu karo", "gaana play karo", "gaana pause karo", "gaana badlo",
+            "song roko", "pause song", "pause video",
+            "next song", "next track", "agla gaana", "agla song",
+            "previous song", "previous track", "pichla gaana", "pichla song",
+            "गाना रोको", "गाना चालू करो", "गाना बजाओ", "अगला गाना", "पिछला गाना",
+            "अगला सॉन्ग", "पिछला सॉन्ग", "सॉन्ग रोको"
+        )
+    }
+
+    private fun handleMediaControl(cmd: String): RouteResult {
+        val c = cmd.trim()
+        val keyCode = when {
+            listOf("next", "agla", "अगला").any { c.contains(it) } -> KeyEvent.KEYCODE_MEDIA_NEXT
+            listOf("previous", "pichla", "पिछला").any { c.contains(it) } -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+        }
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+            val msg = when (keyCode) {
+                KeyEvent.KEYCODE_MEDIA_NEXT -> "Agla gaana laga diya."
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS -> "Pichla gaana laga diya."
+                else -> if (listOf("pause", "roko", "रोको").any { c.contains(it) }) "Gaana pause kar diya."
+                else "Play kar diya."
+            }
+            RouteResult(msg, isAction = true)
+        } catch (e: Exception) {
+            Log.w(TAG, "Media key dispatch failed: ${e.message}")
+            RouteResult("Media control abhi nahi ho paya, phir se try karo na.", isAction = true)
         }
     }
 
@@ -858,7 +1133,7 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
 
     private fun isShortDirectYouTubeSearch(cmd: String): Boolean {
         val c = cmd.trim()
-        if (isExactOpenYouTube(c)) return false
+        if (isExactOpenYouTube(c) || isMediaControlCommand(c)) return false
         val words = c.split(Regex("\\s+")).filter { it.isNotBlank() }
         // Keep local matching only for exact/very short commands (max 4 words) with explicit media intent.
         if (words.size > 4) return false
@@ -892,8 +1167,10 @@ Main tumhari dost bhi hoon aur assistant bhi.
 Commands:
 - open <app> / <app> kholo
 - torch on/off, brightness 40, volume 60
-- set alarm 07:30, set timer 60, create meeting <title>
-- remember key = value / recall key / list memory
+- set alarm 07:30 / subah 6 baje ka alarm lagao, 10 minute ka timer lagao
+- call <number> / <number> ko call lagao, whatsapp par <number> ko message bhejo <text>
+- play / pause / next song / previous song
+- create meeting <title>, remember key = value / recall key / list memory
 - list files / search file <name>
 - generate image <prompt>
 

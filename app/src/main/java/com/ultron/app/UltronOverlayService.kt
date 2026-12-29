@@ -161,11 +161,13 @@ class UltronOverlayService : Service() {
                 downAtMs = System.currentTimeMillis()
                 dragging = false
                 longPressed = false
-                longPressRunnable = Runnable {
+                longPressRunnable?.let { handler.removeCallbacks(it) }
+                val runnable = Runnable {
                     longPressed = true
                     openMainActivity()
                 }
-                handler.postDelayed(longPressRunnable, 550L)
+                longPressRunnable = runnable
+                handler.postDelayed(runnable, 550L)
                 return true
             }
             MotionEvent.ACTION_MOVE -> {

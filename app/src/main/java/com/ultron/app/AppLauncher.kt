@@ -30,7 +30,22 @@ class AppLauncher(private val context: Context) {
         "phone pe" to "phonepe",
         "g pay" to "gpay",
         "google pay" to "gpay",
-        "google maps" to "maps"
+        "google maps" to "maps",
+        // Hindi / Hinglish app names spoken via hi-IN SpeechRecognizer
+        "इंस्टाग्राम" to "instagram",
+        "इन्स्टाग्राम" to "instagram",
+        "इंस्टा" to "instagram",
+        "व्हाट्सएप" to "whatsapp",
+        "व्हाट्सएप्प" to "whatsapp",
+        "व्हाट्स अप" to "whatsapp",
+        "यूट्यूब" to "youtube",
+        "यू ट्यूब" to "youtube",
+        "फेसबुक" to "facebook",
+        "जीमेल" to "gmail",
+        "गूगल मैप्स" to "maps",
+        "कैमरा" to "camera",
+        "फ़ोन" to "phone",
+        "फोन" to "phone"
     )
 
     private val FILLER = Regex(

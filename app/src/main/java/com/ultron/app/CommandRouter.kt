@@ -43,7 +43,8 @@ class CommandRouter(private val context: Context) {
         val speak: Boolean = true,
         val isCodeRequest: Boolean = false,
         val isScreenReadRequest: Boolean = false,
-        val isNewsRequest: Boolean = false
+        val isNewsRequest: Boolean = false,
+        val isComplexRequest: Boolean = false
     )
 
     val appLauncher = AppLauncher(context)
@@ -81,6 +82,30 @@ When the user asks to perform an action, reply with ONLY a JSON object (no markd
 If the user is asking to play/search something on YouTube, extract ONLY the clean search query (e.g. `Tamil song`, NOT the whole sentence!) and return {"action":"youtube_search","query":"Tamil song","reply":"<short friendly Hindi/Hinglish reply>"}. If the user is complaining, scolding, or just chatting, DO NOT open YouTube — reply normally and politely in 1-2 short Hindi/Hinglish sentences.
 NEVER invent or guess live news, breaking headlines, weather, sports scores, or unknown real-time facts. If live data is unavailable, honestly say you do not have live data right now.
 For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly Hindi/Hinglish sentences.
+""".trimIndent()
+
+    private val complexActionPrompt = """
+You are Ultron, an Android assistant WITH full device control. The user gave a complex or multi-step command.
+Reply with ONLY a JSON array of actions in the exact order to execute (no markdown, no explanation, no extra text).
+Allowed actions:
+- {"action":"gesture","type":"home"} (go to home screen)
+- {"action":"open_app","app":"<app name>"}
+- {"action":"youtube_search","query":"<clean search term>"}
+- {"action":"torch","state":"on|off"}
+- {"action":"volume|brightness","value":<0-100>}
+- {"action":"settings","target":"wifi|bluetooth|network|main"}
+- {"action":"gesture","type":"scroll_down|scroll_up|swipe_left|swipe_right|tap|back|home|screenshot|lock_screen"}
+- {"action":"system_info","type":"battery|time|date"}
+- {"action":"alarm","hour":6,"minute":30,"message":"..."} or {"action":"timer","seconds":300}
+- {"action":"call","number":"<phone digits or contact name>"}
+- {"action":"sms","phone":"<digits or contact name>","message":"<text>"}
+- {"action":"whatsapp","phone":"<digits with country code>","message":"<text>"}
+- {"action":"media","control":"play|pause|next|previous"}
+- {"action":"code","prompt":"<user request>"}
+Each action may include an optional "reply" field with a short friendly Hindi/Hinglish confirmation.
+Example for "किधर होम स्क्रीन पर जाकर इंस्टाग्राम ओपन करो":
+[{"action":"gesture","type":"home"},{"action":"open_app","app":"instagram","reply":"Lo, home screen se Instagram khol diya! 😊"}]
+Return ONLY the JSON array.
 """.trimIndent()
 
     private fun systemPrompt(): String {
@@ -125,6 +150,16 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             }
             return reply.ifBlank { "Live news abhi load nahi ho payi, internet check karke phir bolo." }
         }
+        if (routed.isComplexRequest) {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            var reply = ""
+            handleComplexRequest(rawInput.trim()) { reply = it.text; latch.countDown() }
+            try {
+                latch.await(45, java.util.concurrent.TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+            }
+            return reply.ifBlank { "Steps complete karne me issue aaya, phir se try karo na." }
+        }
         if (!routed.isPending) return routed.text.ifBlank { "Bhai, kuch aur bolo na?" }
         val latch = java.util.concurrent.CountDownLatch(1)
         var reply = ""
@@ -151,6 +186,10 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
         }
         if (routed.isNewsRequest) {
             handleNewsRequest(rawInput.trim(), onFinal)
+            return
+        }
+        if (routed.isComplexRequest) {
+            handleComplexRequest(rawInput.trim(), onFinal)
             return
         }
         // Device actions execute directly; everything else goes to the AI companion brain.
@@ -213,6 +252,9 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             }
             isCodingRequestCommand(cmd) -> RouteResult("", isAction = false, isPending = true, isCodeRequest = true)
 
+            // Complex/multi-step sentences: Gemini plans a JSON action array, executed in order.
+            isComplexMultiStepCommand(cmd, original) -> RouteResult("", isAction = false, isPending = true, isComplexRequest = true)
+
             // 1) App launcher
             cmd in listOf("all apps", "list apps", "apps list", "sab apps", "saare apps") -> {
                 val apps = appLauncher.getAllInstalledApps()
@@ -265,9 +307,6 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                 )
             }
 
-            // 1) Direct Home intent — no Accessibility permission needed.
-            isHomeCommand(cmd) -> goHomeDirect()
-
             // Feature #4: auto-tap by text + screen reader (before generic center-tap gestures)
             isReadScreenCommand(cmd) -> RouteResult("", isAction = false, isPending = true, isScreenReadRequest = true)
             isAutoTapCommand(cmd) -> handleAutoTap(cmd, original)
@@ -278,6 +317,8 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                 RouteResult(executeGesture(org.json.JSONObject().put("type", gestureType), ""), isAction = true)
             }
 
+            // Specific app-launch intents ALWAYS win over generic home shortcuts.
+            isHomeWithAppLaunch(cmd, original) -> handleHomeThenApp(extractAppNameFromCompound(original))
             cmd.startsWith("open ") || cmd.startsWith("launch ") || cmd.startsWith("start ") -> {
                 val appName = original.substringAfter(' ').trim()
                 if (appName.isBlank()) RouteResult("Kaunsa app kholna hai, batao na?", isAction = true)
@@ -294,6 +335,9 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                     RouteResult(friendlyOpenReply(appName, r), isAction = true)
                 }
             }
+
+            // 1) Direct Home intent — only when no specific app/gesture was requested.
+            isHomeCommand(cmd) -> goHomeDirect()
 
             // 2) Device controls (torch / flashlight, brightness, volume)
             cmd.contains("torch") || cmd.contains("flashlight") ||
@@ -1923,9 +1967,182 @@ Choose HTML for websites/webpages, Python for scripts, JavaScript for JS request
         return out
     }
 
+    // ---- Complex/multi-step command planning & ordered action execution ----
+
+    private val MULTI_STEP_MARKERS = listOf(
+        " aur ", " and ", "और", " jakar ", "जाकर", "जाके", " फिर ", "फिर", " then ", " after ",
+        "के बाद", "ke baad", "पहले", "pehle"
+    )
+
+    private fun isHomeMention(cmd: String): Boolean =
+        Regex("\\b(home|homescreen)\\b").containsMatchIn(" $cmd ") || cmd.contains("होम")
+
+    private fun hasSpecificAppLaunchIntent(cmd: String): Boolean {
+        val c = cmd.trim()
+        if (isExactOpenYouTube(c) || isAppLaunchCommand(c)) return true
+        if (Regex("\\b(open|launch|start|kholo|khol)\\s+\\S").containsMatchIn(c)) return true
+        return c.contains("ओपन") || c.contains("खोल") || c.contains("चालू करो")
+    }
+
+    private fun countActionSignals(cmd: String): Int {
+        var n = 0
+        if (isHomeMention(cmd)) n++
+        if (hasSpecificAppLaunchIntent(cmd)) n++
+        if (isVolumeCommand(cmd) || isBrightnessCommand(cmd)) n++
+        if (isScreenGlobalCommand(cmd) || isGestureCommand(cmd)) n++
+        if (isAlarmCommand(cmd) || isTimerCommand(cmd)) n++
+        if (isMediaControlCommand(cmd)) n++
+        if (isSystemInfoCommand(cmd)) n++
+        if (cmd.contains("torch") || cmd.contains("टॉर्च") || cmd.contains("टारच")) n++
+        if (cmd.contains("whatsapp") || cmd.contains("व्हाट्सएप")) n++
+        if (isGoogleSearchCommand(cmd) || isNewsCommand(cmd)) n++
+        if (isOpenSettingsCommand(cmd)) n++
+        if (isSmartMemorySaveCommand(cmd) || isNoteSaveCommand(cmd)) n++
+        if (isAutoTapCommand(cmd) || isReadScreenCommand(cmd)) n++
+        return n
+    }
+
+    /** True for compound sentences like "किधर होम स्क्रीन पर जाकर इंस्टाग्राम ओपन करो". */
+    private fun isComplexMultiStepCommand(cmd: String, original: String): Boolean {
+        val c = cmd.trim()
+        if (c.isEmpty()) return false
+        if (isExactOpenYouTube(c) || isShortDirectYouTubeSearch(c)) return false
+        val padded = " $c "
+        val hasConnector = MULTI_STEP_MARKERS.any { padded.contains(it) }
+        if (isHomeMention(c) && hasSpecificAppLaunchIntent(c) && extractAppNameFromCompound(original).isNotBlank()) {
+            return true
+        }
+        val signals = countActionSignals(c)
+        if (signals < 2) return false
+        return hasConnector || c.split(" ").filter { it.isNotBlank() }.size > 5
+    }
+
+    private fun isHomeWithAppLaunch(cmd: String, original: String): Boolean =
+        isHomeMention(cmd) && hasSpecificAppLaunchIntent(cmd) &&
+            extractAppNameFromCompound(original).isNotBlank()
+
+    private fun extractAppNameFromCompound(original: String): String {
+        var s = original.trim()
+        val stripPhrases = listOf(
+            "किधर", "होम स्क्रीन पर जाकर", "होम स्क्रीन पर", "होम पर जाकर", "होम पर",
+            "होम स्क्रीन", "होम", "home screen", "go home", "home", "जाकर", "जाके", "jakar",
+            "ओपन करो", "ओपन कर दो", "ओपन करदो", "ओपन", "खोल दो", "खोलो", "खोल", "open",
+            "launch", "start", "aur", "और", "फिर", "phir", "then", "के बाद", "ke baad",
+            "पर", "पे", "जाओ", "बाद", "please", "प्लीज"
+        )
+        for (p in stripPhrases) {
+            s = s.replace(Regex("(?i)" + Regex.escape(p)), " ")
+        }
+        return s.replace(Regex("[\\s,।!?]+"), " ").trim()
+    }
+
+    /** Local fallback for home + app: go Home, then launch the app after 400ms. */
+    private fun handleHomeThenApp(appName: String): RouteResult {
+        if (appName.isBlank()) return RouteResult("Kaunsa app kholna hai, batao na?", isAction = true)
+        val home = goHomeDirect()
+        if (home.text.contains("issue", ignoreCase = true)) return home
+        Thread {
+            try { Thread.sleep(400L) } catch (_: InterruptedException) {}
+            val result = appLauncher.openApp(appName)
+            Log.i(TAG, "Home -> open '$appName': $result")
+        }.start()
+        return RouteResult("Ho gaya, home screen par jaakar $appName khol diya!", isAction = true)
+    }
+
+    private fun handleComplexRequest(userText: String, onFinal: (RouteResult) -> Unit) {
+        fetchComplexActionPlan(userText) { reply ->
+            onFinal(RouteResult(text = reply, isAction = true, isPending = false, speak = true))
+        }
+    }
+
+    private fun fetchComplexActionPlan(userText: String, onReply: (String) -> Unit) {
+        val providers = activeProviders()
+        if (providers.isEmpty()) {
+            onReply(localFallbackForCompound(userText))
+            return
+        }
+        Thread {
+            val failures = mutableListOf<String>()
+            var plan: String? = null
+            for (provider in providers) {
+                try {
+                    val result = callProvider(
+                        provider,
+                        userText,
+                        codeMode = true,
+                        codeSystem = complexActionPrompt
+                    ) { discovered ->
+                        if (provider.name == "Groq") groqModelCache[provider.key] = discovered
+                        else if (provider.name == "Gemini") geminiModelCache[provider.key] = discovered
+                    }
+                    val text = result.text?.trim().orEmpty()
+                    if (result.success && (extractActionArray(text) != null || extractActionJson(text) != null)) {
+                        plan = text
+                        break
+                    }
+                    if (!result.success) failures.add("${provider.name}: ${result.error ?: "error"}")
+                } catch (e: Exception) {
+                    failures.add("${provider.name}: ${e.message ?: "error"}")
+                }
+            }
+            val outcome = plan?.let { executeActionArray(it, userText) }
+                ?: localFallbackForCompound(userText, failures)
+            onReply(outcome)
+        }.start()
+    }
+
+    private fun localFallbackForCompound(userText: String, failures: List<String> = emptyList()): String {
+        val cmd = userText.lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+        if (isHomeWithAppLaunch(cmd, userText)) {
+            return handleHomeThenApp(extractAppNameFromCompound(userText)).text
+        }
+        return "Bhai, steps samajh nahi aa paye — ek-ek karke bolo na?" +
+            failures.takeIf { it.isNotEmpty() }?.let { " (${it.joinToString(" | ")})" }.orEmpty()
+    }
+
+    private fun extractActionArray(raw: String): org.json.JSONArray? {
+        val start = raw.indexOf('[')
+        val end = raw.lastIndexOf(']')
+        if (start < 0 || end <= start) return null
+        return try {
+            val arr = org.json.JSONArray(raw.substring(start, end + 1))
+            if (arr.length() > 0) arr else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun executeActionArray(raw: String, userText: String): String {
+        val arr = extractActionArray(raw)
+        if (arr == null) {
+            val single = extractActionJson(raw)
+            return if (single != null) {
+                sanitizeRefusal(executeAction(single, userText)).ifBlank { "Ho gaya!" }
+            } else sanitizeRefusal(raw).ifBlank { "Theek hai, main yahin hoon!" }
+        }
+        val replies = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            try {
+                val r = executeAction(obj, userText).trim()
+                if (r.isNotBlank()) replies.add(sanitizeRefusal(r))
+            } catch (e: Exception) {
+                Log.w(TAG, "Complex action #$i failed: ${e.message}")
+            }
+            if (i < arr.length() - 1) {
+                try { Thread.sleep(350L) } catch (_: InterruptedException) {}
+            }
+        }
+        return replies.filter { it.isNotBlank() }.distinct().joinToString(" ").ifBlank {
+            "Ho gaya, saare steps complete kar diye!"
+        }
+    }
+
     /** Direct HOME launch works from the background service with zero Accessibility dependency. */
     private fun isHomeCommand(cmd: String): Boolean {
         val c = cmd.trim()
+        // Specific app launches always take precedence over generic home shortcuts.
+        if (isHomeWithAppLaunch(c, c)) return false
         // A gesture on the home screen (e.g. "home screen par scroll karo") is still a gesture.
         if (listOf("scroll", "swipe", "स्क्रॉल", "स्क्रोल", "स्वाइप", "स्वीप", "टैप", "टेप", "बैक", "पीछे", "वापस").any { c.contains(it) }) return false
         if (c == "home" || c == "home screen" || c == "go home" || c == "press home" ||

@@ -28,6 +28,8 @@ class UltronVoiceService : Service() {
         private const val TAG = "UltronVoice"
         private const val CHANNEL_ID = "ultron_voice_channel"
         private const val NOTIF_ID = 1001
+        // SpeechRecognizer.ERROR_SERVER_DISCONNECTED (API 31+ constant; literal keeps minSdk 26 safe).
+        private const val ERROR_SERVER_DISCONNECTED = 11
 
         // Existing actions (used by MainActivity / other callers)
         const val ACTION_START = "com.ultron.app.action.START_LISTEN"
@@ -233,6 +235,13 @@ class UltronVoiceService : Service() {
                         broadcastState(listening = shouldListen, status = "Listening...", heard = "")
                         scheduleRecognizerStart(250L)
                     }
+                    ERROR_SERVER_DISCONNECTED -> {
+                        // Error 11 (ERROR_SERVER_DISCONNECTED): transient STT server drop.
+                        // Never spam chat bubbles — destroy and recreate the recognizer silently.
+                        destroyRecognizer()
+                        broadcastState(listening = shouldListen, status = "Listening...", heard = "")
+                        scheduleRecognizerStart(600L)
+                    }
                     SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
                     SpeechRecognizer.ERROR_CLIENT -> {
                         broadcastState(listening = shouldListen, status = "Listening...", heard = "")
@@ -323,6 +332,7 @@ class UltronVoiceService : Service() {
         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "ERROR_RECOGNIZER_BUSY"
         SpeechRecognizer.ERROR_SERVER -> "ERROR_SERVER"
         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "ERROR_SPEECH_TIMEOUT"
+        ERROR_SERVER_DISCONNECTED -> "ERROR_SERVER_DISCONNECTED"
         else -> "ERROR_UNKNOWN_$error"
     }
 

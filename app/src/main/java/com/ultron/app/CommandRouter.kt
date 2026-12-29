@@ -2132,14 +2132,7 @@ Choose HTML for websites/webpages, Python for scripts, JavaScript for JS request
 
     private fun activeProviders(): List<Provider> {
         val list = mutableListOf<Provider>()
-        ApiKeys.getGroqKey(context).takeIf { it.isNotBlank() }?.let { key ->
-            list.add(Provider(
-                name = "Groq",
-                key = key,
-                endpoint = "https://api.groq.com/openai/v1/chat/completions",
-                model = groqModelCache[key] ?: "llama-3.3-70b-versatile"
-            ))
-        }
+        // Gemini-first for natural conversation + JSON action extraction.
         Prefs.getApiKey(context).takeIf { it.isNotBlank() }?.let { key ->
             list.add(Provider(
                 name = "Gemini",
@@ -2147,6 +2140,14 @@ Choose HTML for websites/webpages, Python for scripts, JavaScript for JS request
                 endpoint = "https://generativelanguage.googleapis.com/v1beta/models",
                 model = geminiModelCache[key] ?: "gemini-2.5-flash",
                 isGemini = true
+            ))
+        }
+        ApiKeys.getGroqKey(context).takeIf { it.isNotBlank() }?.let { key ->
+            list.add(Provider(
+                name = "Groq",
+                key = key,
+                endpoint = "https://api.groq.com/openai/v1/chat/completions",
+                model = groqModelCache[key] ?: "llama-3.3-70b-versatile"
             ))
         }
         Prefs.getMistralApiKey(context).takeIf { it.isNotBlank() }?.let { key ->
@@ -2172,7 +2173,7 @@ Choose HTML for websites/webpages, Python for scripts, JavaScript for JS request
     private fun fetchCompanionReply(userText: String, onReply: (String) -> Unit) {
         val providers = activeProviders()
         if (providers.isEmpty()) {
-            onReply("Bhai, upar Settings (Key) button mein apni API keys paste karke Save karo.")
+            onReply("Bhai, upar Settings (Key) button mein Gemini API key paste karke Save karo.")
             return
         }
         // Never on the Main thread: NetworkOnMainThreadException would otherwise be swallowed.

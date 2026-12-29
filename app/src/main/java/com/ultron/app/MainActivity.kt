@@ -145,7 +145,13 @@ class MainActivity : AppCompatActivity() {
             when (i.action) {
                 UltronVoiceService.ACTION_HEARD -> {
                     val text = i.getStringExtra(UltronVoiceService.EXTRA_TEXT).orEmpty()
-                    if (text.isNotBlank()) runOnUiThread { addSystemMessage(text) }
+                    if (text.isNotBlank()) runOnUiThread {
+                        if (text.startsWith("Heard:", ignoreCase = true)) {
+                            val heard = text.removePrefix("Heard:").trim()
+                            if (heard.isNotBlank()) statusSubtitle.text = "Heard: ${heard.take(48)}"
+                        }
+                        addSystemMessage(text)
+                    }
                 }
                 UltronVoiceService.ACTION_COMMAND_RESULT -> {
                     val cmd = i.getStringExtra(UltronVoiceService.EXTRA_COMMAND).orEmpty()
@@ -166,8 +172,8 @@ class MainActivity : AppCompatActivity() {
                     val status = i.getStringExtra(UltronVoiceService.EXTRA_STATUS).orEmpty()
                     val heard = i.getStringExtra(UltronVoiceService.EXTRA_HEARD).orEmpty()
                     if (status.isNotBlank()) statusSubtitle.text = status
-                    if (heard.isNotBlank() && status.contains("Hearing", true)) {
-                        statusSubtitle.text = "Hearing: ${heard.take(42)}"
+                    if (heard.isNotBlank() && status.contains("Heard", true)) {
+                        statusSubtitle.text = "Heard: ${heard.take(48)}"
                     }
                     when {
                         status.contains("Speaking", true) || UltronTts.isSpeaking() -> setAvatarMode(Mode.SPEAKING)
@@ -518,6 +524,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun speakReply(text: String) {
         if (text.isBlank()) return
+        // In background voice mode the service owns TTS + relistening.
+        if (UltronVoiceService.isRunning) return
         setAvatarMode(Mode.SPEAKING)
         statusSubtitle.text = "Speaking..."
         UltronTts.speak(this, text) {
@@ -567,7 +575,7 @@ class MainActivity : AppCompatActivity() {
             action = if (manualOnce) UltronVoiceService.ACTION_LISTEN_ONCE else UltronVoiceService.ACTION_START
         }
         ContextCompat.startForegroundService(this, intent)
-        addSystemMessage(if (manualOnce) "Mic tap: sun raha hoon (5s)..." else "Voice listening started (background silent mode).")
+        addSystemMessage(if (manualOnce) "Mic tap: sun raha hoon..." else "Voice listening started (native SpeechRecognizer).")
         updateStatusUi()
         setAvatarMode(Mode.LISTENING)
         Toast.makeText(this, if (manualOnce) "Sun raha hoon..." else "Ultron listening", Toast.LENGTH_SHORT).show()

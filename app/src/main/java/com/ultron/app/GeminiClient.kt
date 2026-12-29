@@ -1,7 +1,9 @@
 package com.ultron.app
 
+import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -11,6 +13,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -25,7 +28,7 @@ object GeminiClient {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
-    private const val MODEL = "gemini-3.5"
+    private const val MODEL = "gemini-2.5-flash"
     private const val ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent"
 
     private const val SYSTEM_INSTRUCTION = """
@@ -36,6 +39,7 @@ Replies short aur clear rakho: usually 1-3 sentences, voice ke liye perfect.
 Lokesh ki energy match karo — agar wo casual hai to tum bhi casual, agar serious hai to helpful aur calm.
 Jab zarurat ho to halka sa encouragement ya friendly touch do, lekin overacting mat karo.
 Agar user kuch device action maange (jaise app kholna, torch, back/home), to confirm style me short reply do.
+Kabhi bhi aaj ki taaza khabar, live news, weather, ya unknown facts khud se bana kar mat bolo; agar live data nahi hai to seedha batao.
 """
 
     fun generateReply(
@@ -82,6 +86,69 @@ Agar user kuch device action maange (jaise app kholna, torch, back/home), to con
             .addHeader("Content-Type", "application/json")
             .build()
 
+        enqueueGenerateRequest(req, onResult, onError)
+    }
+
+    /** Multimodal Gemini Vision analysis for a captured camera Bitmap. */
+    fun analyzeImage(
+        apiKey: String,
+        bitmap: Bitmap,
+        prompt: String,
+        onResult: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val key = apiKey.trim()
+        if (key.isBlank()) {
+            post { onError("MISSING_KEY") }
+            return
+        }
+        val baos = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+        val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+        val userPrompt = prompt.trim().ifBlank {
+            "Is photo me kya dikh raha hai? 2-3 short clear Hindi/Hinglish sentences me batao."
+        }
+
+        val bodyJson = JSONObject().apply {
+            put("system_instruction", JSONObject().apply {
+                put("parts", JSONArray().apply {
+                    put(JSONObject().apply { put("text", SYSTEM_INSTRUCTION.trim()) })
+                })
+            })
+            put("contents", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("role", "user")
+                    put("parts", JSONArray().apply {
+                        put(JSONObject().apply { put("text", userPrompt) })
+                        put(JSONObject().apply {
+                            put("inlineData", JSONObject().apply {
+                                put("mimeType", "image/jpeg")
+                                put("data", b64)
+                            })
+                        })
+                    })
+                })
+            })
+            put("generationConfig", JSONObject().apply {
+                put("temperature", 0.4)
+                put("maxOutputTokens", 240)
+            })
+        }
+
+        val req = Request.Builder()
+            .url("$ENDPOINT?key=$key")
+            .post(bodyJson.toString().toRequestBody(jsonMedia))
+            .addHeader("Content-Type", "application/json")
+            .build()
+
+        enqueueGenerateRequest(req, onResult, onError)
+    }
+
+    private fun enqueueGenerateRequest(
+        req: Request,
+        onResult: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
         client.newCall(req).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 post { onError("NETWORK:${e.message ?: "network error"}") }
@@ -96,11 +163,8 @@ Agar user kuch device action maange (jaise app kholna, torch, back/home), to con
                         return
                     }
                     val text = extractText(raw)
-                    if (text.isNotBlank()) {
-                        post { onResult(text) }
-                    } else {
-                        post { onError("EMPTY_RESPONSE") }
-                    }
+                    if (text.isNotBlank()) post { onResult(text) }
+                    else post { onError("EMPTY_RESPONSE") }
                 }
             }
         })

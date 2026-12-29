@@ -11,12 +11,18 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
+import androidx.core.content.ContextCompat
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserFactory
 import java.io.File
+import java.io.StringReader
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -36,7 +42,8 @@ class CommandRouter(private val context: Context) {
         val isPending: Boolean = false,
         val speak: Boolean = true,
         val isCodeRequest: Boolean = false,
-        val isScreenReadRequest: Boolean = false
+        val isScreenReadRequest: Boolean = false,
+        val isNewsRequest: Boolean = false
     )
 
     val appLauncher = AppLauncher(context)
@@ -48,7 +55,9 @@ class CommandRouter(private val context: Context) {
     val freeMediaModels = FreeMediaModels()
     val callHandler = CallHandler(context)
     val fileManager = FileManager(context)
-    val codingAgent = CodingAgent()
+    val codingAgent = CodingAgent().apply {
+        setApiKeyProvider { Prefs.getApiKey(context) }
+    }
     val projectBuilder = ProjectBuilder(context)
     val meetingManager = MeetingManager(context)
 
@@ -64,10 +73,13 @@ When the user asks to perform an action, reply with ONLY a JSON object (no markd
 - Battery/Time/Date: {"action":"system_info","type":"battery|time|date","reply":"..."}
 - Alarm/Timer: {"action":"alarm","hour":6,"minute":30,"message":"...","reply":"..."} or {"action":"timer","seconds":300,"reply":"..."}
 - Call: {"action":"call","number":"<phone digits or contact name>","reply":"..."}
+- SMS: {"action":"sms","phone":"<digits or contact name>","message":"<text>","reply":"..."}
 - WhatsApp message: {"action":"whatsapp","phone":"<digits with country code>","message":"<text>","reply":"..."}
+- Call/Reply Automation: {"action":"auto_mode","target":"auto_answer|auto_reply","state":"on|off","reply":"..."}
 - Media play/pause/next/previous: {"action":"media","control":"play|pause|next|previous","reply":"..."}
 - Coding/Website/App request: {"action":"code","prompt":"<user request>","reply":"..."}
 If the user is asking to play/search something on YouTube, extract ONLY the clean search query (e.g. `Tamil song`, NOT the whole sentence!) and return {"action":"youtube_search","query":"Tamil song","reply":"<short friendly Hindi/Hinglish reply>"}. If the user is complaining, scolding, or just chatting, DO NOT open YouTube — reply normally and politely in 1-2 short Hindi/Hinglish sentences.
+NEVER invent or guess live news, breaking headlines, weather, sports scores, or unknown real-time facts. If live data is unavailable, honestly say you do not have live data right now.
 For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly Hindi/Hinglish sentences.
 """.trimIndent()
 
@@ -103,6 +115,16 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             }
             return reply.ifBlank { "Screen par abhi koi text nahi mila." }
         }
+        if (routed.isNewsRequest) {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            var reply = ""
+            handleNewsRequest(rawInput.trim()) { reply = it.text; latch.countDown() }
+            try {
+                latch.await(35, java.util.concurrent.TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+            }
+            return reply.ifBlank { "Live news abhi load nahi ho payi, internet check karke phir bolo." }
+        }
         if (!routed.isPending) return routed.text.ifBlank { "Bhai, kuch aur bolo na?" }
         val latch = java.util.concurrent.CountDownLatch(1)
         var reply = ""
@@ -127,6 +149,10 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             handleReadScreen(onFinal)
             return
         }
+        if (routed.isNewsRequest) {
+            handleNewsRequest(rawInput.trim(), onFinal)
+            return
+        }
         // Device actions execute directly; everything else goes to the AI companion brain.
         if (routed.isAction) {
             onFinal(routed.copy(text = routed.text.ifBlank { "Bhai, kuch aur bolo na?" }))
@@ -148,6 +174,18 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
         if (cmd.isEmpty()) return RouteResult("Kuch bolo na, main sun raha hoon.", isAction = false)
 
         return when {
+            // Feature #5: floating overlay bubble toggle
+            isOverlayOnCommand(cmd) -> handleOverlayOn()
+            isOverlayOffCommand(cmd) -> handleOverlayOff()
+            isCameraVisionCommand(cmd) -> handleCameraVisionLaunch(original)
+            isVoiceCallScreenCommand(cmd) -> handleVoiceCallScreenLaunch()
+
+            // Call Auto-Attend & SMS/Social Auto-Reply toggles
+            isAutoAnswerToggleCommand(cmd) -> handleAutoAnswerToggle(cmd)
+            isAutoReplyToggleCommand(cmd) -> handleAutoReplyToggle(cmd)
+            isSetAutoReplyMessageCommand(cmd) -> handleSetAutoReplyMessage(original)
+            isSetCallGreetingCommand(cmd) -> handleSetCallGreeting(original)
+
             // Feature #4: wake word toggle + combo routines
             isWakeWordOnCommand(cmd) -> {
                 Prefs.setWakeWordEnabled(context, true)
@@ -208,13 +246,16 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             isScreenGlobalCommand(cmd) -> handleScreenGlobalCommand(cmd)
             isMediaControlCommand(cmd) -> handleMediaControl(cmd)
 
-            // Settings / WiFi / Network / Bluetooth
-            cmd.contains("setting") || cmd.contains("wifi") || cmd.contains("network") ||
-                cmd.contains("bluetooth") || cmd.contains("internet") -> {
+            // Live news & explicit Google search (before settings/call heuristics)
+            isGoogleSearchCommand(cmd) -> handleGoogleSearchCommand(original)
+            isNewsCommand(cmd) -> RouteResult("", isAction = false, isPending = true, isNewsRequest = true)
+
+            // Settings / WiFi / Network / Bluetooth (only explicit open/toggle commands)
+            isOpenSettingsCommand(cmd) -> {
                 val target = when {
-                    cmd.contains("bluetooth") -> "bluetooth"
-                    cmd.contains("wifi") -> "wifi"
-                    cmd.contains("network") || cmd.contains("internet") -> "network"
+                    cmd.contains("bluetooth") || cmd.contains("ब्लूटूथ") -> "bluetooth"
+                    cmd.contains("wifi") || cmd.contains("वाईफाई") || cmd.contains("वाई-फाई") -> "wifi"
+                    cmd.contains("network") || cmd.contains("internet") || cmd.contains("नेटवर्क") -> "network"
                     else -> "main"
                 }
                 RouteResult(
@@ -300,14 +341,15 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                 else RouteResult(freeMediaModels.generateVideo(FreeMediaModels.VideoRequest(prompt = prompt)), isAction = true)
             }
 
-            // 6) Call/SMS helper + quick call + WhatsApp direct message
-            isWhatsAppMessageCommand(cmd) -> handleWhatsAppMessage(original)
-            isCallCommand(cmd) -> handleCallCommand(cmd, original)
-            cmd.startsWith("reply suggestion ") -> RouteResult(callHandler.suggestReply(original.substringAfter("reply suggestion ", "").trim()), isAction = true)
+            // 6) Call/SMS helper + quick call + SMS + WhatsApp direct message
             cmd == "last call" -> {
                 val e = callHandler.getLastCallEvent()
                 RouteResult(if (e == null) "Koi recent call event nahi mila." else "Last call: ${e.state} ${e.incomingNumber ?: ""}", isAction = true)
             }
+            cmd.startsWith("reply suggestion ") -> RouteResult(callHandler.suggestReply(original.substringAfter("reply suggestion ", "").trim()), isAction = true)
+            isSmsCommand(cmd) -> handleSmsCommand(original)
+            isWhatsAppMessageCommand(cmd) -> handleWhatsAppMessage(original)
+            isCallCommand(cmd) -> handleCallCommand(cmd, original)
 
             // 7) File manager
             cmd.startsWith("list files") -> {
@@ -353,6 +395,7 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                     .fold(onSuccess = { RouteResult("Ho gaya! Python template bana diya: ${it.absolutePath}", isAction = true) },
                         onFailure = { RouteResult("Python template nahi bana: ${it.message}", isAction = true) })
             }
+            cmd.startsWith("push project ") -> handlePushProjectCommand(original)
 
             // 12) Meeting/alarm/timer (Hindi + Hinglish + English)
             isAlarmCommand(cmd) || isTimerCommand(cmd) -> handleAlarmOrTimer(cmd, original)
@@ -389,7 +432,10 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             "call ", "whatsapp", "pause", "next song", "previous song", "कॉल", "व्हाट्सएप", "अलार्म", "टाइमर",
             "yaad rakh", "kya yaad", "my memories", "memory clear", "note save", "save note", "show notes",
             "mere notes", "notes clear", "website bana", "script bana", "code likho", "याद रख", "नोट", "वेबसाइट",
-            "wake word", "gaming mode", "good night", "read screen", "dabao", "गेमिंग मोड", "गुड नाइट", "स्क्रीन पढ़ो", "दबाओ"
+            "wake word", "gaming mode", "good night", "read screen", "dabao", "गेमिंग मोड", "गुड नाइट", "स्क्रीन पढ़ो", "दबाओ",
+            "overlay", "bubble", "ओवरले", "बबल", "taaza khabar", "taza khabar", "latest news", "ताज़ा ख़बर", "ताजा खबर",
+            "समाचार", "न्यूज़", "google search", "गूगल सर्च", "sms", "एसएमएस", "auto answer", "auto reply",
+            "ऑटो रिप्लाई", "कॉल अटेंड", "camera", "कैमरा", "फेस"
         )
         return actionHints.any { cmd.contains(it) }
     }
@@ -525,9 +571,33 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
                 if (target.isBlank()) "Kisko call karna hai, batao na?"
                 else handleCallCommand("call $target", "call $target").text
             }
+            "sms" -> {
+                val msg = obj.optString("message", "").ifBlank { "Hi" }
+                val rawPhone = obj.optString("phone", "").trim()
+                val contactName = obj.optString("name", "").trim()
+                val resolvedPhone = rawPhone.ifBlank {
+                    if (contactName.isNotBlank()) lookupContactNumber(contactName).orEmpty() else ""
+                }
+                if (resolvedPhone.isBlank()) "SMS ke liye number ya sahi contact name batao."
+                else callHandler.sendSms(resolvedPhone, msg)
+            }
+            "auto_mode" -> {
+                val target = obj.optString("target", "").lowercase(Locale.ROOT)
+                val enable = obj.optString("state", "on").lowercase(Locale.ROOT) !in setOf("off", "false", "band")
+                when (target) {
+                    "auto_answer" -> handleAutoAnswerToggle(if (enable) "auto answer on" else "auto answer off").text
+                    "auto_reply" -> handleAutoReplyToggle(if (enable) "auto reply on" else "auto reply off").text
+                    else -> friendly.ifBlank { "Mode update ho gaya." }
+                }
+            }
             "whatsapp" -> {
                 val msg = obj.optString("message", "").ifBlank { "Hi" }
-                launchWhatsAppMessage(obj.optString("phone", ""), msg, obj.optString("name", "")).text
+                val rawPhone = obj.optString("phone", "").trim()
+                val contactName = obj.optString("name", "").trim()
+                val resolvedPhone = rawPhone.ifBlank {
+                    if (contactName.isNotBlank()) lookupContactNumber(contactName).orEmpty() else ""
+                }
+                launchWhatsAppMessage(resolvedPhone, msg, contactName).text
             }
             "media" -> handleMediaControl(obj.optString("control", "play_pause")).text
             "gesture" -> executeGesture(obj, friendly)
@@ -710,9 +780,24 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
     }
 
     private fun isCallCommand(cmd: String): Boolean {
-        val padded = " $cmd "
-        return padded.contains("call ") || padded.contains(" call") ||
-            listOf("कॉल", "क़ॉल", "फोन", "फ़ोन", "dial").any { cmd.contains(it) }
+        val c = cmd.trim()
+        val padded = " $c "
+        val hasQuestionWords = listOf(
+            "kya", "kyu", "kyun", "kyon", "kaise", "permission", "setting", "issue", "problem",
+            "क्या", "क्यों", "कैसे", "परमिशन", "दिक्कत", "समस्या"
+        ).any { padded.contains(" $it ") || c.contains(it) }
+        val hasPhoneDigits = extractPhoneNumber(normalizeDigits(c)) != null
+        val explicitVerb = listOf(
+            "call karo", "call lagao", "call karna", "call karke", "dial ", "make a call",
+            "कॉल करो", "कॉल लगाओ", "कॉल कर", "कॉल लगाना", "फोन करो", "फोन लगाओ", "फ़ोन करो", "फ़ोन लगाओ"
+        ).any { c.contains(it) }
+        val prefixMatch = Regex("^\\s*(call|dial|कॉल|फोन|फ़ोन)\\b").containsMatchIn(c)
+        val suffixMatch = Regex("\\b(call|dial)\\s*$").containsMatchIn(c) ||
+            listOf(" को कॉल", " को फोन", " को फ़ोन", " पर कॉल").any { c.contains(it) }
+        if (explicitVerb || hasPhoneDigits && (padded.contains(" call ") || c.contains("कॉल") || c.contains("फोन") || c.contains("फ़ोन"))) {
+            return true
+        }
+        return !hasQuestionWords && (prefixMatch || suffixMatch)
     }
 
     private fun handleCallCommand(cmd: String, original: String): RouteResult {
@@ -722,26 +807,177 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             return launchDialer(phone, "Lo, $phone ka dialer khol diya — call button dabao.")
         }
         val name = original
-            .replace(Regex("(?i)\\b(call|karo|lagao|laga|to|dial|phone|please|mujhe)\\b"), " ")
-            .replace(Regex("(कॉल|क़ॉल|फोन|फ़ोन|करो|लगाओ|लगाना|को|मुझे|प्लीज़|प्लीज)"), " ")
+            .replace(Regex("(?i)\\b(call|karo|lagao|laga|to|dial|phone|please|mujhe|ko|par|pe)\\b"), " ")
+            .replace(Regex("(?<![\\u0900-\\u097F])(कॉल|क़ॉल|फोन|फ़ोन|करो|लगाओ|लगाना|को|पर|पे|मुझे|प्लीज़|प्लीज)(?![\\u0900-\\u097F])"), " ")
             .replace(Regex("\\s+"), " ").trim()
         val number = if (name.isNotBlank()) lookupContactNumber(name) else null
-        val reply = if (number != null) "Lo, $name ka dialer khol diya — call button dabao."
-        else "Number ya contact ka naam batao, main dialer khol dunga."
-        return launchDialer(number ?: "", reply)
+        return if (number != null) {
+            launchDialer(number, "Lo, $name ($number) ka dialer khol diya — call button dabao.")
+        } else {
+            RouteResult("Number ya contact ka naam nahi mila. Sahi number ya contact name batao, main dialer khol dunga.", isAction = true)
+        }
     }
 
-    private fun launchDialer(number: String, reply: String): RouteResult {
+    private fun launchDialer(number: String, @Suppress("UNUSED_PARAMETER") reply: String): RouteResult {
+        val clean = number.filter { it.isDigit() || it == '+' }
+        if (clean.isBlank()) return RouteResult("Number ya contact ka naam nahi mila.", isAction = true)
+        return RouteResult(callHandler.placeCall(clean), isAction = true)
+    }
+
+    private fun isSmsCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        val hasSms = listOf(" sms ", " एसएमएस ", " text message ").any { c.contains(it) } ||
+            cmd.startsWith("sms ") || cmd.startsWith("send sms ")
+        val hasSend = listOf("bhejo", "bhej", "send", "karo", "भेजो", "भेज", "करो").any { cmd.contains(it) }
+        val isToggle = cmd.contains("reply on") || cmd.contains("reply off") ||
+            cmd.contains("रिप्लाई ऑन") || cmd.contains("रिप्लाई ऑफ")
+        return hasSms && hasSend && !isToggle
+    }
+
+    private fun handleSmsCommand(original: String): RouteResult {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+            return RouteResult("SMS bhejne ke liye SEND_SMS permission chahiye — screen par CALL/REPLY chip ya App Settings me allow karo.", isAction = true)
+        }
+        val stripped = original
+            .replace(Regex("(?i)\\b(send|sms|text|message|msg|bhejo|bhej|karo|kar|to|ko|par|pe)\\b"), " ")
+            .replace(Regex("(?<![\\u0900-\\u097F])(एसएमएस|मैसेज|संदेश|भेजो|भेज|करो|को|पर|पे)(?![\\u0900-\\u097F])"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+        val norm = normalizeDigits(stripped)
+        var phone = extractPhoneNumber(norm)
+        var msg = stripped.replace(Regex("(?:\\+?\\d[\\d\\s\\-()]{6,22})"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+        if (phone == null && msg.isNotBlank()) {
+            val words = msg.split(" ").filter { it.isNotBlank() }
+            if (words.isNotEmpty()) {
+                val found = lookupContactNumber(words.first())
+                if (found != null) {
+                    phone = found
+                    msg = words.drop(1).joinToString(" ").trim()
+                }
+            }
+        }
+        if (phone.isNullOrBlank()) return RouteResult("SMS kisko bhejna hai? Number ya contact name ke saath message bolo.", isAction = true)
+        if (msg.isBlank()) return RouteResult("SMS me kya likhna hai, message bhi batao na.", isAction = true)
+        return RouteResult(callHandler.sendSms(phone, msg), isAction = true)
+    }
+
+    private fun isAutoAnswerToggleCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        return listOf(
+            "auto answer", "call attend", "auto attend", "call auto", "auto call",
+            "कॉल ऑटो", "ऑटो अटेंड", "कॉल उठाना", "ऑटो कॉल"
+        ).any { c.contains(it) } && listOf("on", "off", "enable", "disable", "ऑन", "ऑफ", "ऑफ़", "चालू", "बंद").any { c.contains(it) }
+    }
+
+    private fun handleAutoAnswerToggle(cmd: String): RouteResult {
+        val off = listOf("off", "disable", "band", "ऑफ", "ऑफ़", "बंद").any { " $cmd ".contains(it) }
+        Prefs.setAutoAnswerEnabled(context, !off)
+        if (off) return RouteResult("Call auto-attend OFF kar diya.", isAction = true)
+        val hasAns = ContextCompat.checkSelfPermission(context, Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED
+        val hasState = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+        return if (hasAns && hasState) {
+            RouteResult("Call auto-attend ON! Incoming call aate hi speaker par Ultron greeting bolega.", isAction = true)
+        } else {
+            RouteResult("Call auto-attend ON kar diya, par ANSWER_PHONE_CALLS / READ_PHONE_STATE permission chahiye — screen par CALL chip dabao.", isAction = true)
+        }
+    }
+
+    private fun isAutoReplyToggleCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        return listOf(
+            "auto reply", "sms reply", "ऑटो रिप्लाई", "एसएमएस रिप्लाई", "मैसेज रिप्लाई"
+        ).any { c.contains(it) } && listOf("on", "off", "enable", "disable", "ऑन", "ऑफ़", "ऑफ", "चालू", "बंद").any { c.contains(it) }
+    }
+
+    private fun handleAutoReplyToggle(cmd: String): RouteResult {
+        val off = listOf("off", "disable", "band", "ऑफ", "ऑफ़", "बंद").any { " $cmd ".contains(it) }
+        Prefs.setAutoReplyEnabled(context, !off)
+        if (off) return RouteResult("Auto-reply (SMS/Social) OFF kar diya.", isAction = true)
+        val hasSms = ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
+        val nlEnabled = try {
+            Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners")
+                .orEmpty().contains(context.packageName, ignoreCase = true)
+        } catch (_: Exception) { false }
+        val notes = mutableListOf<String>()
+        if (!hasSms) notes.add("SEND_SMS allow karo (REPLY chip)")
+        if (!nlEnabled) notes.add("NL ON karo (Notification Access)")
+        return if (notes.isEmpty()) {
+            RouteResult("Auto-reply ON! Missed/busy call par SMS aur WhatsApp/SMS notifications par auto-reply jayega.", isAction = true)
+        } else {
+            RouteResult("Auto-reply ON kar diya. Poori tarah chalne ke liye: ${notes.joinToString(" aur ")}.", isAction = true)
+        }
+    }
+
+    private fun isSetAutoReplyMessageCommand(cmd: String): Boolean =
+        cmd.startsWith("set auto reply ") || cmd.startsWith("auto reply message ")
+
+    private fun handleSetAutoReplyMessage(original: String): RouteResult {
+        val msg = original.substringAfter("reply ", "").trim()
+        if (msg.isBlank()) return RouteResult("Auto-reply ka message text batao na.", isAction = true)
+        Prefs.setAutoReplyMessage(context, msg)
+        return RouteResult("Auto-reply message save ho gaya: $msg", isAction = true)
+    }
+
+    private fun isSetCallGreetingCommand(cmd: String): Boolean =
+        cmd.startsWith("set call greeting ") || cmd.startsWith("call greeting ")
+
+    private fun handleSetCallGreeting(original: String): RouteResult {
+        val msg = original.substringAfter("greeting ", "").trim()
+        if (msg.isBlank()) return RouteResult("Call greeting ka text batao na.", isAction = true)
+        Prefs.setCallGreeting(context, msg)
+        return RouteResult("Call greeting save ho gaya: $msg", isAction = true)
+    }
+
+    private fun isCameraVisionCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        return listOf(
+            "camera dekho", "camera kholo", "mera face dekho", "face dekho", "take photo",
+            "photo dekho", "कैमरा खोलो", "कैमरा देखो", "मेरा चेहरा देखो", "चेहरा देखो", "फोटो देखो"
+        ).any { c.contains(it) }
+    }
+
+    private fun handleCameraVisionLaunch(original: String): RouteResult {
         return try {
-            val uri = Uri.parse("tel:" + number.filter { it.isDigit() || it == '+' })
-            context.startActivity(Intent(Intent.ACTION_DIAL, uri).apply {
+            context.startActivity(Intent(context, MainActivity::class.java).apply {
+                putExtra("extra_open_camera", true)
+                putExtra("extra_camera_prompt", original)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            })
+            RouteResult("Camera khol raha hoon — photo click karo, main dekh kar bataunga.", isAction = true)
+        } catch (e: Exception) {
+            RouteResult("Camera screen open nahi ho payi: ${e.message}", isAction = true)
+        }
+    }
+
+    private fun isVoiceCallScreenCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        return listOf("voice call screen", "call orb", "वॉइस कॉल स्क्रीन").any { c.contains(it) }
+    }
+
+    private fun handleVoiceCallScreenLaunch(): RouteResult {
+        return try {
+            context.startActivity(Intent(context, VoiceCallActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             })
-            RouteResult(reply, isAction = true)
+            RouteResult("Voice call screen khol di.", isAction = true)
         } catch (e: Exception) {
-            Log.w(TAG, "Dialer launch failed: ${e.message}")
-            RouteResult("Dialer kholne me issue aaya, phir se try karo na.", isAction = true)
+            RouteResult("Voice call screen open nahi ho payi: ${e.message}", isAction = true)
         }
+    }
+
+    private fun handlePushProjectCommand(original: String): RouteResult {
+        val body = original.substringAfter("push project ", "").trim()
+        val parts = body.split(Regex("\\s+to\\s+", RegexOption.IGNORE_CASE), limit = 2)
+        if (parts.size < 2) return RouteResult("Format: push project <name> to <owner/repo>", isAction = true)
+        val projectName = parts[0].trim()
+        val repo = parts[1].trim()
+        val root = File(context.getExternalFilesDir(null) ?: context.filesDir, "projects/$projectName")
+        if (!root.exists()) return RouteResult("Project '$projectName' nahi mila.", isAction = true)
+        val res = projectBuilder.pushToGitHub(
+            root,
+            ProjectBuilder.GitHubPushConfig(repoFullName = repo) { Prefs.getGitHubToken(context) }
+        )
+        return RouteResult(res, isAction = true)
     }
 
     private fun extractPhoneNumber(input: String): String? {
@@ -772,21 +1008,37 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
     }
 
     private fun isWhatsAppMessageCommand(cmd: String): Boolean {
-        val hasApp = listOf("whatsapp", "व्हाट्सएप", "वाट्सएप", "wp").any { cmd.contains(it) }
-        val hasSend = listOf("message", "msg", "bhejo", "भेजो", "send", "भेज", "text").any { cmd.contains(it) }
-        return hasApp && hasSend
+        val hasApp = listOf("whatsapp", "व्हाट्सएप", "वाट्सएप", "वाट्सऐप", "wp").any { cmd.contains(it) }
+        if (!hasApp) return false
+        val hasSend = listOf(
+            "message", "msg", "bhejo", "भेजो", "send", "भेज", "text", "karo", "करो", "bolo", "बोलो", "likho", "लिखो"
+        ).any { cmd.contains(it) }
+        val hasQuestion = listOf("kya", "kyu", "kaise", "permission", "क्या", "क्यों", "कैसे").any { " $cmd ".contains(" $it ") }
+        return hasSend && !hasQuestion
     }
 
     private fun handleWhatsAppMessage(original: String): RouteResult {
         val stripped = original
-            .replace(Regex("(?i)^\\s*(send\\s+)?(whatsapp|व्हाट्सएप|वाट्सएप|wp)\\s+(par|to|pe|per|mein|me)?\\s*"), " ")
-            .replace(Regex("(?i)\\b(ko|message|msg|bhejo|bhej|send|text|kar|karo|lagao)\\b"), " ")
-            .replace(Regex("(को|मैसेज|संदेश|भेजो|भेज|करो|करें|पर|पे| में|मे)"), " ")
+            .replace(Regex("(?i)\\b(send|whatsapp|wp|par|to|pe|per|mein|me|ko|message|msg|bhejo|bhej|text|kar|karo|lagao|bolo)\\b"), " ")
+            .replace(Regex("(?<![\\u0900-\\u097F])(व्हाट्सएप|वाट्सएप|वाट्सऐप|को|मैसेज|संदेश|भेजो|भेज|करो|करें|बोलो|पर|पे|में|मे|सीधा)(?![\\u0900-\\u097F])"), " ")
             .replace(Regex("\\s+"), " ").trim()
-        val phoneRaw = extractPhoneNumber(normalizeDigits(stripped))
-        val msg = stripped.replace(Regex("(?:\\+?\\d[\\d\\s\\-()]{6,22})"), " ")
-            .replace(Regex("\\s+"), " ").trim().ifBlank { "Hi" }
-        return launchWhatsAppMessage(phoneRaw.orEmpty(), msg, "")
+        val norm = normalizeDigits(stripped)
+        var phoneRaw = extractPhoneNumber(norm)
+        var contactName = ""
+        var msg = stripped.replace(Regex("(?:\\+?\\d[\\d\\s\\-()]{6,22})"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+        if (phoneRaw == null && msg.isNotBlank()) {
+            val words = msg.split(" ").filter { it.isNotBlank() }
+            if (words.isNotEmpty()) {
+                val firstFound = lookupContactNumber(words.first())
+                if (firstFound != null) {
+                    phoneRaw = firstFound
+                    contactName = words.first()
+                    msg = words.drop(1).joinToString(" ").trim()
+                }
+            }
+        }
+        return launchWhatsAppMessage(phoneRaw.orEmpty(), msg.ifBlank { "Hi" }, contactName)
     }
 
     private fun launchWhatsAppMessage(phone: String, message: String, contactName: String): RouteResult {
@@ -815,8 +1067,21 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
             }
         }
         val who = contactName.ifBlank { number }
-        val reply = if (number.isNotBlank()) "Lo, WhatsApp par $who ko message ready hai — bhejne ke liye tap karo."
-        else "Number nahi mila, WhatsApp me contact select karke message bhejo."
+        if (ok && number.isNotBlank() && UltronAccessibilityService.instance != null) {
+            Handler(Looper.getMainLooper()).postDelayed({
+                try {
+                    UltronAccessibilityService.instance?.clickWhatsAppSendButton()
+                } catch (e: Exception) {
+                    Log.w(TAG, "WhatsApp auto-send tap failed: ${e.message}")
+                }
+            }, 1600L)
+        }
+        val autoSendReady = ok && number.isNotBlank() && UltronAccessibilityService.instance != null
+        val reply = when {
+            number.isNotBlank() && autoSendReady -> "Lo, WhatsApp par $who ko message khol diya aur Send daba raha hoon."
+            number.isNotBlank() -> "Lo, WhatsApp par $who ko message ready hai — bhejne ke liye tap karo."
+            else -> "Number nahi mila, WhatsApp me contact select karke message bhejo."
+        }
         return if (ok) RouteResult(reply, isAction = true)
         else RouteResult("WhatsApp kholne me issue aaya, phir se try karo na.", isAction = true)
     }
@@ -855,6 +1120,62 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
         } catch (e: Exception) {
             Log.w(TAG, "Media key dispatch failed: ${e.message}")
             RouteResult("Media control abhi nahi ho paya, phir se try karo na.", isAction = true)
+        }
+    }
+
+    // ---- Feature #5: floating overlay bubble toggle ----
+
+    private fun isOverlayOnCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        return listOf(
+            "overlay on", "floating button on", "bubble on", "floating bubble on",
+            "ओवरले ऑन", "फ़्लोटिंग बटन ऑन", "फ्लोटिंग बटन ऑन", "बबल ऑन"
+        ).any { c.contains(it) }
+    }
+
+    private fun isOverlayOffCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        return listOf(
+            "overlay off", "floating button off", "bubble off", "floating bubble off",
+            "ओवरले ऑफ", "ओवरले ऑफ़", "फ़्लोटिंग बटन ऑफ", "फ्लोटिंग बटन ऑफ", "बबल ऑफ"
+        ).any { c.contains(it) }
+    }
+
+    private fun handleOverlayOn(): RouteResult {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
+            try {
+                context.startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:${context.packageName}")
+                    ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Overlay settings launch failed: ${e.message}")
+            }
+            return RouteResult(
+                "Display over other apps permission ON karo. Phir main floating bubble dikha dunga.",
+                isAction = true
+            )
+        }
+        return try {
+            Prefs.setOverlayBootEnabled(context, true)
+            ContextCompat.startForegroundService(context, Intent(context, UltronOverlayService::class.java))
+            RouteResult("Floating Ultron bubble ON! Kisi bhi app par tap karke bulao.", isAction = true)
+        } catch (e: Exception) {
+            Log.w(TAG, "Overlay start failed: ${e.message}")
+            RouteResult("Overlay start nahi ho paya: ${e.message}", isAction = true)
+        }
+    }
+
+    private fun handleOverlayOff(): RouteResult {
+        return try {
+            Prefs.setOverlayBootEnabled(context, false)
+            context.stopService(Intent(context, UltronOverlayService::class.java))
+            RouteResult("Floating bubble OFF kar diya.", isAction = true)
+        } catch (e: Exception) {
+            Log.w(TAG, "Overlay stop failed: ${e.message}")
+            RouteResult("Overlay band nahi ho paya: ${e.message}", isAction = true)
         }
     }
 
@@ -951,10 +1272,8 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
 
     private fun handleAutoTap(cmd: String, original: String): RouteResult {
         val target = extractAutoTapTarget(cmd, original) ?: return RouteResult("Kya dabana hai, batao na?", isAction = true)
-        val svc = UltronAccessibilityService.instance
-        if (svc == null || !UltronAccessibilityService.isEnabled(context)) {
-            return RouteResult(openAccessibilitySettingsFor("text par tap"), isAction = true)
-        }
+        val svc = requireAccessibilityService("text par tap")
+            ?: return RouteResult(accessibilityUnavailableMessage("text par tap"), isAction = true)
         val ok = try { svc.clickNodeByText(target) } catch (e: Exception) {
             Log.w(TAG, "Auto-tap by text failed: ${e.message}")
             false
@@ -976,9 +1295,9 @@ For pure casual chat (hi, kaise ho, jokes), reply normally in 1-2 short friendly
     }
 
     private fun handleReadScreen(onFinal: (RouteResult) -> Unit) {
-        val svc = UltronAccessibilityService.instance
-        if (svc == null || !UltronAccessibilityService.isEnabled(context)) {
-            onFinal(RouteResult(openAccessibilitySettingsFor("screen read"), isAction = true))
+        val svc = requireAccessibilityService("screen read")
+        if (svc == null) {
+            onFinal(RouteResult(accessibilityUnavailableMessage("screen read"), isAction = true))
             return
         }
         val text = try { svc.readScreenText() } catch (e: Exception) {
@@ -1401,10 +1720,8 @@ Choose HTML for websites/webpages, Python for scripts, JavaScript for JS request
     }
 
     private fun executeGlobalAction(type: String, friendly: String): String {
-        val svc = UltronAccessibilityService.instance
-        if (svc == null || !UltronAccessibilityService.isEnabled(context)) {
-            return openAccessibilitySettingsFor("screenshot/lock screen")
-        }
+        val svc = requireAccessibilityService("screenshot/lock screen")
+            ?: return accessibilityUnavailableMessage("screenshot/lock screen")
         val ok = try {
             when (type) {
                 "screenshot" -> svc.doScreenshot()
@@ -1418,6 +1735,21 @@ Choose HTML for websites/webpages, Python for scripts, JavaScript for JS request
         return if (ok) friendly else "Screenshot/lock abhi nahi ho paya, ek baar phir bolo na."
     }
 
+    private fun requireAccessibilityService(what: String): UltronAccessibilityService? {
+        val svc = UltronAccessibilityService.instance
+        return if (svc != null) svc else null
+    }
+
+    private fun accessibilityUnavailableMessage(what: String): String {
+        val enabledInSettings = UltronAccessibilityService.isEnabled(context)
+        openAccessibilitySettingsFor(what)
+        return if (enabledInSettings) {
+            "Accessibility ON hai par service abhi bind nahi hui. Settings me 'Ultron Android Automation' ek baar OFF karke wapas ON karo, phir $what chal jayega."
+        } else {
+            "Accessibility OFF hai. Settings me 'Ultron Android Automation' ON karo, phir main $what kar dunga."
+        }
+    }
+
     private fun openAccessibilitySettingsFor(what: String): String {
         try {
             context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
@@ -1427,6 +1759,168 @@ Choose HTML for websites/webpages, Python for scripts, JavaScript for JS request
             Log.w(TAG, "Accessibility settings launch failed: ${e.message}")
         }
         return "Accessibility OFF hai. Settings me 'Ultron Android Automation' ON karo, phir main $what kar dunga."
+    }
+
+    // ---- Live News (Google News RSS) & Explicit Google Search ----
+
+    private fun isOpenSettingsCommand(cmd: String): Boolean {
+        val c = cmd.trim()
+        val padded = " $c "
+        val hasTarget = listOf(
+            "setting", "wifi", "wi-fi", "bluetooth", "network",
+            "सेटिंग", "वाईफाई", "वाई-फाई", "ब्लूटूथ", "नेटवर्क"
+        ).any { c.contains(it) }
+        if (!hasTarget) return false
+        val isQuestion = listOf(
+            "kya", "kyu", "kyun", "kyon", "kaise", "samjhao", "explain", "batao",
+            "khabar", "news", "search", "problem", "issue", "dikkat", "dikkhat", "error",
+            "क्या", "क्यों", "कैसे", "समझाओ", "बताओ", "खबर", "ख़बर", "न्यूज़", "सर्च", "दिक्कत", "समस्या"
+        ).any { padded.contains(" $it ") || c.contains(it) }
+        val explicitOpen = listOf(
+            "open ", "launch ", "start ", "kholo", "khol do", "chalu", "enable", "on karo",
+            "खोलो", "खोल दो", "चालू करो", "ऑन करो"
+        ).any { c.contains(it) }
+        val exact = c in setOf("settings", "setting", "wifi", "bluetooth", "सेटिंग", "सेटिंग्स", "वाईफाई", "ब्लूटूथ")
+        return exact || explicitOpen || (!isQuestion && c.split(" ").size <= 3)
+    }
+
+    private fun isGoogleSearchCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        return listOf(
+            "google par search", "google pe search", "search on google", "google search",
+            "गूगल पर सर्च", "गूगल पे सर्च", "गूगल सर्च"
+        ).any { c.contains(it) }
+    }
+
+    private fun handleGoogleSearchCommand(original: String): RouteResult {
+        val q = original.trim()
+            .replace(Regex("(?i)\\b(google|par|pe|on|search|karo|kar|do|please)\\b"), " ")
+            .replace(Regex("(?<![\\u0900-\\u097F])(गूगल|पर|पे|सर्च|करो|कर|दो)(?![\\u0900-\\u097F])"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+        if (q.isBlank()) return RouteResult("Google par kya search karun, batao na?", isAction = true)
+        return RouteResult(
+            if (launchWebSearch(q)) "Lo, Google par '$q' search khol diya."
+            else "Google search kholne me issue aaya, phir se try karo na.",
+            isAction = true
+        )
+    }
+
+    private fun isNewsCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        val hasNews = listOf(
+            "taaza khabar", "taza khabar", "taaja khabar", "latest news", "breaking news",
+            "today news", "today's news", "aaj ki news", "aaj ki khabar", "headlines",
+            "news", "समाचार", "ताज़ा ख़बर", "ताजा खबर", "ताज़ा खबर", "आज की खबर",
+            "आज की ख़बर", "ताजा समाचार", "न्यूज़", "न्यूज", "खबर बताओ", "ख़बर बताओ"
+        ).any { c.contains(it) }
+        if (!hasNews) return false
+        val isFeedbackComplaint = listOf(
+            "faked", "galat bataya", "अलग ही", "गलत", "बनाती", "create karke"
+        ).any { c.contains(it) }
+        return !isFeedbackComplaint
+    }
+
+    private fun handleNewsRequest(userText: String, onFinal: (RouteResult) -> Unit) {
+        Thread {
+            val headlines = fetchGoogleNewsHeadlines(userText)
+            if (headlines.isEmpty()) {
+                onFinal(RouteResult(
+                    "Abhi live news fetch nahi ho payi (internet check karo). Chaaho to 'google search taaza khabar' bolkar browser khol sakte ho.",
+                    isAction = true
+                ))
+                return@Thread
+            }
+            val joined = headlines.mapIndexed { i, h -> "${i + 1}. $h" }.joinToString("\n")
+            val providers = activeProviders()
+            if (providers.isNotEmpty()) {
+                val prompt = "User asked: \"$userText\"\nHere are real live Google News headlines fetched right now:\n$joined\n\n" +
+                    "Give a short, clear Hindi/Hinglish spoken summary of these headlines in 3-4 sentences. " +
+                    "Use ONLY the facts from the headlines above; do NOT add or invent any news."
+                for (provider in providers) {
+                    val res = callProvider(provider, prompt, codeMode = true, codeSystem = "You summarize verified news headlines accurately in concise Hindi/Hinglish.")
+                    val text = res.text?.trim().orEmpty()
+                    if (res.success && text.isNotEmpty()) {
+                        onFinal(RouteResult(text, isAction = true))
+                        return@Thread
+                    }
+                }
+            }
+            onFinal(RouteResult("Aaj ki taaza khabrein:\n$joined", isAction = true))
+        }.start()
+    }
+
+    private fun fetchGoogleNewsHeadlines(userText: String, limit: Int = 5): List<String> {
+        val topic = userText
+            .replace(Regex("(?i)\\b(aaj|ki|ke|ka|taaza|taza|taaja|latest|breaking|today|news|headlines|khabar|khabrein|batao|bata|sunao|kya|hai|chal|raha|internet|google|par)\\b"), " ")
+            .replace(Regex("(?<![\\u0900-\\u097F])(आज|की|के|का|ताज़ा|ताजा|ख़बर|खबर|खबरें|समाचार|न्यूज़|न्यूज|बताओ|सुनाओ|क्या|चल|रहा|है|इंटरनेट|गूगल|पर)(?![\\u0900-\\u097F])"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+        val urls = if (topic.length >= 3) {
+            listOf(
+                "https://news.google.com/rss/search?q=${Uri.encode(topic)}&hl=hi&gl=IN&ceid=IN:hi",
+                "https://news.google.com/rss/search?q=${Uri.encode(topic)}&hl=en-IN&gl=IN&ceid=IN:en"
+            )
+        } else {
+            listOf(
+                "https://news.google.com/rss?hl=hi&gl=IN&ceid=IN:hi",
+                "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en"
+            )
+        }
+        for (url in urls) {
+            try {
+                val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 10000
+                    readTimeout = 12000
+                    setRequestProperty("User-Agent", "Mozilla/5.0")
+                }
+                val body = try {
+                    if (conn.responseCode !in 200..299) ""
+                    else conn.inputStream.bufferedReader().use { it.readText() }
+                } finally {
+                    conn.disconnect()
+                }
+                if (body.isBlank()) continue
+                val items = parseRssTitles(body, limit)
+                if (items.isNotEmpty()) return items
+            } catch (e: Exception) {
+                Log.w(TAG, "News RSS fetch failed ($url): ${e.message}")
+            }
+        }
+        return emptyList()
+    }
+
+    private fun parseRssTitles(xml: String, limit: Int): List<String> {
+        val out = mutableListOf<String>()
+        try {
+            val factory = XmlPullParserFactory.newInstance()
+            val parser = factory.newPullParser()
+            parser.setInput(StringReader(xml))
+            var event = parser.eventType
+            var insideItem = false
+            var currentTag = ""
+            while (event != XmlPullParser.END_DOCUMENT && out.size < limit) {
+                when (event) {
+                    XmlPullParser.START_TAG -> {
+                        currentTag = parser.name.orEmpty()
+                        if (currentTag == "item") insideItem = true
+                    }
+                    XmlPullParser.TEXT, XmlPullParser.CDSECT -> {
+                        if (insideItem && currentTag == "title") {
+                            val title = parser.text?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+                            if (title.isNotBlank() && title !in out) out.add(title)
+                        }
+                    }
+                    XmlPullParser.END_TAG -> {
+                        if (parser.name == "item") insideItem = false
+                        currentTag = ""
+                    }
+                }
+                event = parser.next()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "RSS parse failed: ${e.message}")
+        }
+        return out
     }
 
     /** Direct HOME launch works from the background service with zero Accessibility dependency. */
@@ -1457,10 +1951,13 @@ Choose HTML for websites/webpages, Python for scripts, JavaScript for JS request
     }
 
     private fun isGestureCommand(cmd: String): Boolean {
-        if (listOf("scroll", "swipe", "स्क्रॉल", "स्क्रोल", "स्वाइप", "स्वीप", "टैप", "टेप", "क्लिक", "बैक", "पीछे", "वापस").any { cmd.contains(it) }) return true
+        if (listOf("scroll", "swipe", "स्क्रॉल", "स्क्रोल", "स्वाइप", "स्वीप", "टैप", "टेप", "क्लिक").any { cmd.contains(it) }) return true
         if (Regex("\\b(tap|click|dabao|dabaya|daba)\\b").containsMatchIn(cmd)) return true
-        if (cmd in listOf("back", "go back", "press back", "back button") ||
-            cmd.startsWith("go back ") || cmd.endsWith(" back")) return true
+        val c = cmd.trim()
+        if (c in setOf(
+                "back", "go back", "press back", "back button", "back karo", "back jao",
+                "बैक", "बैक करो", "बैक जाओ", "पीछे जाओ", "पीछे चलो", "वापस जाओ", "वापस चलो", "एक कदम पीछे"
+            ) || c.startsWith("go back ")) return true
         return false
     }
 
@@ -1484,10 +1981,8 @@ Choose HTML for websites/webpages, Python for scripts, JavaScript for JS request
         if (type.contains("screenshot")) return executeGlobalAction("screenshot", friendly.ifBlank { "Screenshot le liya." })
         if (type.contains("lock")) return executeGlobalAction("lock_screen", friendly.ifBlank { "Phone lock kar diya." })
 
-        val svc = UltronAccessibilityService.instance
-        if (svc == null || !UltronAccessibilityService.isEnabled(context)) {
-            return openAccessibilitySettingsFor("scroll/tap/swipe/back")
-        }
+        val svc = requireAccessibilityService("scroll/tap/swipe/back")
+            ?: return accessibilityUnavailableMessage("scroll/tap/swipe/back")
         val w = svc.screenWidth()
         val h = svc.screenHeight()
         val cx = (w * 0.5f).toInt()
@@ -1589,13 +2084,16 @@ Commands:
 - open <app> / <app> kholo
 - torch on/off, brightness 40, volume 60
 - set alarm 07:30 / subah 6 baje ka alarm lagao, 10 minute ka timer lagao
-- call <number> / <number> ko call lagao, whatsapp par <number> ko message bhejo <text>
+- call <number> / <number> ko call lagao, sms bhejo <number> <text>
+- auto answer on/off, auto reply on/off, whatsapp par <number> ko message bhejo <text>
+- camera dekho / voice call screen, push project <name> to <owner/repo>
 - play / pause / next song / previous song
 - create meeting <title>, remember key = value / recall key / list memory
 - yaad rakhna <fact> / kya yaad hai / memory clear
 - note save karo <text> / mere notes dikhao / notes clear karo
 - html website bana do / python script banao / code likho (Downloads/Ultron me save)
-- wake word on / wake word off, gaming mode, good night
+- wake word on / wake word off, overlay on / overlay off, gaming mode, good night
+- aaj ki taaza khabar / google search <query>
 - click <text> / <text> dabao, read screen
 - list files / search file <name>
 - generate image <prompt>

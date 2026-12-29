@@ -44,6 +44,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var micBadge: TextView
     private lateinit var voiceBadge: TextView
     private lateinit var notifBadge: TextView
+    private lateinit var accChip: TextView
+    private lateinit var ovrChip: TextView
+    private lateinit var callChip: TextView
+    private lateinit var replyChip: TextView
+    private var pendingVisionPrompt: String = ""
     private lateinit var avatarImage: ImageView
     private lateinit var avatarRing: FrameLayout
     private lateinit var avatarGlow: View
@@ -68,6 +73,56 @@ class MainActivity : AppCompatActivity() {
     private var currentMode = Mode.IDLE
 
     private enum class Mode { IDLE, LISTENING, SPEAKING }
+
+    private val callPermsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { granted ->
+        val missing = granted.filterValues { !it }.keys
+        if (missing.isEmpty()) {
+            addSystemMessage("Call, Contacts & SMS permissions granted.")
+        } else {
+            addSystemMessage("Kuch permissions abhi denied hain: ${missing.joinToString { it.substringAfterLast('.') }}")
+        }
+        updateBadgesOnly()
+    }
+
+    private val cameraPreviewLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicturePreview()
+    ) { bmp ->
+        if (bmp == null) {
+            addSystemMessage("Camera capture cancelled.")
+            return@registerForActivityResult
+        }
+        val key = Prefs.getApiKey(this)
+        if (key.isBlank()) {
+            addAssistantMessage("Camera vision ke liye upar ⚙ KEY me Gemini API key paste karke Save karo.")
+            return@registerForActivityResult
+        }
+        val prompt = pendingVisionPrompt.ifBlank {
+            "Is photo me kya dikh raha hai? 2-3 short clear Hindi/Hinglish sentences me batao."
+        }
+        pendingVisionPrompt = ""
+        addSystemMessage("Photo le liya, Gemini Vision se analyze ho raha hai...")
+        GeminiClient.analyzeImage(
+            apiKey = key,
+            bitmap = bmp,
+            prompt = prompt,
+            onResult = { reply ->
+                speakReply(reply)
+                addAssistantMessage(reply)
+            },
+            onError = { err ->
+                addAssistantMessage("Camera vision error: $err")
+            }
+        )
+    }
+
+    private val cameraPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) cameraPreviewLauncher.launch(null)
+        else addSystemMessage("Camera permission denied.")
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -172,6 +227,21 @@ class MainActivity : AppCompatActivity() {
         addAssistantMessage("Hey! Main Ultron hoon, tumhara friendly AI companion. Bolo, kya karna hai? 💙")
         updateStatusUi()
         setAvatarMode(Mode.IDLE)
+        handleLaunchExtras(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchExtras(intent)
+    }
+
+    private fun handleLaunchExtras(i: Intent?) {
+        if (i?.getBooleanExtra("extra_open_camera", false) == true) {
+            pendingVisionPrompt = i.getStringExtra("extra_camera_prompt").orEmpty()
+            i.removeExtra("extra_open_camera")
+            launchCameraVision()
+        }
     }
 
     override fun onStart() {
@@ -304,11 +374,31 @@ class MainActivity : AppCompatActivity() {
             text = "Friendly voice companion • Silent mode (no mic popup)"; textSize = 11f; setTextColor(textMuted); gravity = Gravity.CENTER
             setPadding(0, dp(2), 0, 0)
         }
+        val permRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        accChip = makeBadge("ACC")
+        ovrChip = makeBadge("OVR")
+        callChip = makeBadge("CALL")
+        replyChip = makeBadge("REPLY")
+        accChip.setOnClickListener { openAccessibilitySettings() }
+        ovrChip.setOnClickListener { onOverlayChipTap() }
+        callChip.setOnClickListener { onCallChipTap() }
+        replyChip.setOnClickListener { onReplyChipTap() }
+        permRow.addView(accChip); permRow.addView(spaceW(5))
+        permRow.addView(ovrChip); permRow.addView(spaceW(5))
+        permRow.addView(callChip); permRow.addView(spaceW(5))
+        permRow.addView(replyChip)
 
         hero.addView(avatarRing)
         hero.addView(statusLabel)
         hero.addView(statusSubtitle)
         hero.addView(hint)
+        hero.addView(permRow)
         return hero
     }
 
@@ -372,6 +462,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val camBtn = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginStart = dp(4) }
+            background = rounded(Color.parseColor("#132433"), dp(20).toFloat(), Color.parseColor("#25445D"), 1)
+            setOnClickListener { launchCameraVision() }
+        }
+        camBtn.addView(TextView(this).apply {
+            text = "📷"; textSize = 16f; gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        })
+
         val sendBtn = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(6) }
             background = rounded(Color.parseColor("#132433"), dp(22).toFloat(), Color.parseColor("#25445D"), 1)
@@ -383,8 +483,8 @@ class MainActivity : AppCompatActivity() {
         })
 
         micDockButton = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(52), dp(52)).apply { marginStart = dp(8) }
-            background = rounded(accent, dp(26).toFloat(), Color.parseColor("#7BEFFF"), 1)
+            layoutParams = LinearLayout.LayoutParams(dp(50), dp(50)).apply { marginStart = dp(6) }
+            background = rounded(accent, dp(25).toFloat(), Color.parseColor("#7BEFFF"), 1)
             setOnClickListener { toggleListening() }
         }
         micDockIcon = ImageView(this).apply {
@@ -394,7 +494,7 @@ class MainActivity : AppCompatActivity() {
         }
         micDockButton.addView(micDockIcon)
 
-        dock.addView(inputBox); dock.addView(sendBtn); dock.addView(micDockButton)
+        dock.addView(inputBox); dock.addView(camBtn); dock.addView(sendBtn); dock.addView(micDockButton)
         return dock
     }
 
@@ -486,6 +586,96 @@ class MainActivity : AppCompatActivity() {
         catch (e: Exception) { addSystemMessage("Notification access settings open nahi hua: ${e.message}") }
     }
 
+    private fun openAccessibilitySettings() {
+        try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        catch (e: Exception) { addSystemMessage("Accessibility settings open nahi hua: ${e.message}") }
+    }
+
+    private fun onOverlayChipTap() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            } catch (e: Exception) {
+                addSystemMessage("Overlay permission settings open nahi hua: ${e.message}")
+            }
+            return
+        }
+        if (UltronOverlayService.isRunning) {
+            Prefs.setOverlayBootEnabled(this, false)
+            stopService(Intent(this, UltronOverlayService::class.java))
+            addSystemMessage("Floating bubble OFF kar diya.")
+        } else {
+            Prefs.setOverlayBootEnabled(this, true)
+            ContextCompat.startForegroundService(this, Intent(this, UltronOverlayService::class.java))
+            addSystemMessage("Floating bubble ON! Ab kisi bhi app ke upar tap karke bulao.")
+        }
+        updateBadgesOnly()
+    }
+
+    private fun requiredCallSmsPermissions(): List<String> {
+        val perms = listOf(
+            Manifest.permission.READ_PHONE_STATE,
+            Manifest.permission.READ_CALL_LOG,
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.ANSWER_PHONE_CALLS,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.SEND_SMS
+        )
+        return perms.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+    }
+
+    private fun onCallChipTap() {
+        val missing = requiredCallSmsPermissions()
+        if (missing.isNotEmpty()) {
+            callPermsLauncher.launch(missing.toTypedArray())
+            return
+        }
+        val next = !Prefs.isAutoAnswerEnabled(this)
+        Prefs.setAutoAnswerEnabled(this, next)
+        addSystemMessage(
+            if (next) "Call Auto-Attend ON: incoming call par speaker + greeting chalega."
+            else "Call Auto-Attend OFF kar diya."
+        )
+        updateBadgesOnly()
+    }
+
+    private fun onReplyChipTap() {
+        val missing = requiredCallSmsPermissions()
+        if (missing.isNotEmpty()) {
+            callPermsLauncher.launch(missing.toTypedArray())
+            return
+        }
+        val next = !Prefs.isAutoReplyEnabled(this)
+        Prefs.setAutoReplyEnabled(this, next)
+        val nlNote = if (next && !isNotificationListenerEnabled()) " (WhatsApp/SMS quick-reply ke liye NL bhi ON karo)" else ""
+        addSystemMessage(
+            if (next) "Auto-Reply ON: missed/busy call SMS & notification reply active.$nlNote"
+            else "Auto-Reply OFF kar diya."
+        )
+        updateBadgesOnly()
+    }
+
+    private fun launchCameraVision() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            cameraPermLauncher.launch(Manifest.permission.CAMERA)
+            return
+        }
+        try {
+            cameraPreviewLauncher.launch(null)
+        } catch (e: Exception) {
+            addSystemMessage("Camera open nahi hua: ${e.message}")
+        }
+    }
+
+    private fun isNotificationListenerEnabled(): Boolean {
+        return try {
+            val enabled = Settings.Secure.getString(contentResolver, "enabled_notification_listeners").orEmpty()
+            enabled.contains(packageName, ignoreCase = true)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun updateStatusUi() {
         updateBadgesOnly()
         val mic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -517,13 +707,51 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateBadgesOnly() {
         val mic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-        } else true
         val running = UltronVoiceService.isRunning
+        val nlOn = isNotificationListenerEnabled()
         styleBadge(micBadge, if (mic) "MIC OK" else "MIC NO", mic)
         styleBadge(voiceBadge, if (running) "VOICE ON" else "VOICE OFF", running)
-        styleBadge(notifBadge, "NLA", neutral = true, ok = notif)
+        styleBadge(notifBadge, if (nlOn) "NL ON" else "NL OFF", nlOn, neutral = !nlOn)
+        if (::accChip.isInitialized) {
+            val accBound = UltronAccessibilityService.instance != null
+            val accInSettings = UltronAccessibilityService.isEnabled(this)
+            val accLabel = when {
+                accBound -> "ACC ON"
+                accInSettings -> "ACC REBIND"
+                else -> "ACC OFF"
+            }
+            styleBadge(accChip, accLabel, accBound)
+        }
+        if (::ovrChip.isInitialized) {
+            val canDraw = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
+            val ovrLabel = when {
+                UltronOverlayService.isRunning -> "BUBBLE ON"
+                canDraw -> "OVR READY"
+                else -> "OVR OFF"
+            }
+            styleBadge(ovrChip, ovrLabel, canDraw)
+        }
+        if (::callChip.isInitialized) {
+            val hasCallPerms = ContextCompat.checkSelfPermission(this, Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+            val autoAns = Prefs.isAutoAnswerEnabled(this)
+            val label = when {
+                !hasCallPerms -> "CALL PERM"
+                autoAns -> "CALL AUTO"
+                else -> "CALL OFF"
+            }
+            styleBadge(callChip, label, hasCallPerms && autoAns, neutral = hasCallPerms && !autoAns)
+        }
+        if (::replyChip.isInitialized) {
+            val hasSms = ContextCompat.checkSelfPermission(this, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
+            val autoRep = Prefs.isAutoReplyEnabled(this)
+            val label = when {
+                !hasSms -> "REPLY PERM"
+                autoRep -> "REPLY ON"
+                else -> "REPLY OFF"
+            }
+            styleBadge(replyChip, label, hasSms && autoRep, neutral = hasSms && !autoRep)
+        }
         micDockButton.background = rounded(
             if (running) Color.parseColor("#FF3B5F") else accent,
             dp(26).toFloat(),
@@ -568,13 +796,13 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, dp(6))
         }
         val help = TextView(this).apply {
-            text = "Paste all keys together (spaces, commas or new lines).\nGroq gsk_ • Grok xai- • Gemini AQ/AI • Mistral 32+ chars"
+            text = "Paste all keys together (spaces, commas or new lines).\nGroq gsk_ • Grok xai- • Gemini AQ/AI • GitHub ghp_ • Mistral 32+ chars"
             textSize = 11f
             setTextColor(textMuted)
             setPadding(0, 0, 0, dp(10))
         }
         val input = EditText(this).apply {
-            hint = "gsk_...  AQ...  xai-...  mistral..."
+            hint = "gsk_...  AQ...  xai-...  ghp_...  mistral..."
             setHintTextColor(Color.parseColor("#6E7E92"))
             setTextColor(textMain)
             textSize = 13f

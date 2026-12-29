@@ -83,6 +83,8 @@ class UltronVoiceService : Service() {
     private var audioThread: Thread? = null
     private var recorder: AudioRecord? = null
     private val shouldListen = AtomicBoolean(false)
+    @Volatile private var isBackgroundMode = false
+    @Volatile private var resumeBackgroundAfterManual = false
 
     private lateinit var router: CommandRouter
 
@@ -104,6 +106,8 @@ class UltronVoiceService : Service() {
         when (intent?.action) {
             ACTION_STOP, ACTION_END -> {
                 isManuallyStopped = true
+                isBackgroundMode = false
+                resumeBackgroundAfterManual = false
                 stopListeningInternal()
                 broadcastState(listening = false, status = "Stopped", heard = "")
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -112,15 +116,21 @@ class UltronVoiceService : Service() {
             }
             ACTION_MUTE -> {
                 isMuted = true
+                isBackgroundMode = false
+                resumeBackgroundAfterManual = false
                 pauseListening()
                 updateNotification("Muted")
                 broadcastState(listening = false, status = "Muted", heard = "")
                 return START_STICKY
             }
             ACTION_LISTEN_ONCE -> {
-                // Manual mic tap: one active capture with lower threshold + hard timeout, then exit.
+                // Manual mic tap: one active capture with lower threshold + hard timeout, then restore background mode if it was active.
                 isManuallyStopped = false
                 isMuted = false
+                if (isBackgroundMode && shouldListen.get()) {
+                    resumeBackgroundAfterManual = true
+                }
+                isBackgroundMode = false
                 startAsForeground("Ultron sun raha hai...")
                 startListening(manualOnce = true)
                 return START_NOT_STICKY
@@ -129,6 +139,8 @@ class UltronVoiceService : Service() {
                 // VOICE ON / background listening: silent-gated VAD (higher threshold) to avoid ghost triggers.
                 isManuallyStopped = false
                 isMuted = false
+                isBackgroundMode = true
+                resumeBackgroundAfterManual = false
                 startAsForeground("Ultron sun raha hai...")
                 startListening(manualOnce = false)
                 return START_STICKY
@@ -136,6 +148,8 @@ class UltronVoiceService : Service() {
             else -> {
                 isManuallyStopped = false
                 isMuted = false
+                isBackgroundMode = true
+                resumeBackgroundAfterManual = false
                 startAsForeground("Ultron sun raha hai...")
                 startListening(manualOnce = false)
                 return START_STICKY
@@ -268,9 +282,21 @@ class UltronVoiceService : Service() {
             if (recorder === localRecorder) recorder = null
             if (manualOnce) {
                 shouldListen.set(false)
-                isRunning = false
-                broadcastState(listening = false, status = "Tap avatar to listen", heard = "")
-                try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+                val shouldResumeBg = resumeBackgroundAfterManual && !isManuallyStopped && !isMuted
+                resumeBackgroundAfterManual = false
+                if (shouldResumeBg) {
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        if (!isManuallyStopped && !isMuted) {
+                            isBackgroundMode = true
+                            startAsForeground("Ultron sun raha hai...")
+                            startListening(manualOnce = false)
+                        }
+                    }
+                } else {
+                    isRunning = false
+                    broadcastState(listening = false, status = "Tap avatar to listen", heard = "")
+                    try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+                }
                 // Keep service alive (idle) so async TTS/reply callbacks are not killed by onDestroy race.
             }
             Log.i(TAG, "AudioRecord stopped/released (manualOnce=$manualOnce)")

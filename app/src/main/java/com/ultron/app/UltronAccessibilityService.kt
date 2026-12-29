@@ -188,6 +188,24 @@ class UltronAccessibilityService : AccessibilityService() {
         return if (b.width() > 0 && b.height() > 0) doTap(b.centerX(), b.centerY()) else false
     }
 
+    /** Safely taps WhatsApp's Send button by viewId or exact description without matching message text. */
+    fun clickWhatsAppSendButton(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val pkg = root.packageName?.toString().orEmpty()
+        if (!pkg.startsWith("com.whatsapp")) return false
+        val nodes = ArrayList<AccessibilityNodeInfo>()
+        collectNodes(root, nodes, 400)
+        val target = nodes.firstOrNull { n ->
+            if (!n.isClickable || !n.isEnabled) return@firstOrNull false
+            val id = n.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
+            val desc = n.contentDescription?.toString()?.trim().orEmpty()
+            id.endsWith(":id/send") ||
+                desc.equals("Send", ignoreCase = true) ||
+                desc.equals("भेजें", ignoreCase = true)
+        } ?: return false
+        return performClickSafe(target)
+    }
+
     private fun clickFirstVideo(nodes: List<AccessibilityNodeInfo>): Boolean {
         val h = screenHeight()
         val candidates = nodes.filter { node ->

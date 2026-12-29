@@ -8,6 +8,7 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <package android:name="com.whatsapp" />
     </queries>
 
     <!-- Core -->
@@ -15,7 +16,12 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!-- Feature #5: floating overlay bubble over other apps -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <!-- Device controls -->
     <uses-permission android:name="android.permission.CAMERA" />
@@ -33,9 +39,12 @@
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
 
-    <!-- Calls / SMS / contacts awareness -->
+    <!-- Calls / SMS / contacts awareness & auto-attend -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="android.permission.SEND_SMS" />
     <uses-permission android:name="android.permission.READ_SMS" />
@@ -84,6 +93,17 @@
             android:exported="false"
             android:foregroundServiceType="microphone" />
 
+        <!-- Feature #5: draggable floating Ultron overlay bubble -->
+        <service
+            android:name=".UltronOverlayService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Floating voice assistant trigger overlay bubble" />
+        </service>
+
         <!-- 8. Social automation via notifications (user must enable in settings) -->
         <service
             android:name=".SocialAutomation"
@@ -128,6 +148,16 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="com.ultron.app.CMD" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Boot auto-restore for floating overlay bubble -->
+        <receiver
+            android:name=".UltronBootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
 

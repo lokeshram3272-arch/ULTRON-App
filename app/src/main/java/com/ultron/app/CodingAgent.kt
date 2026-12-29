@@ -36,7 +36,7 @@ class CodingAgent(
         if (request.prompt.isBlank()) return Result.failure(IllegalArgumentException("Prompt empty hai."))
 
         return try {
-            val model = "gemini-1.5-flash"
+            val model = "gemini-2.5-flash"
             val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key"
             val userText = buildString {
                 if (!request.language.isNullOrBlank()) append("Language: ${request.language}\n")

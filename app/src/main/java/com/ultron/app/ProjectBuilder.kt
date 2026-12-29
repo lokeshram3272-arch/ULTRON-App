@@ -1,7 +1,11 @@
 package com.ultron.app
 
 import android.content.Context
+import android.util.Base64
+import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -30,12 +34,74 @@ class ProjectBuilder(private val context: Context) {
         fun push(projectDir: File, config: GitHubPushConfig): Result<String>
     }
 
-    class PlaceholderPusher : GitHubPusher {
-        override fun push(projectDir: File, config: GitHubPushConfig): Result<String> =
-            Result.failure(UnsupportedOperationException("GitHub push hook ready. Configure token/pusher."))
+    /** Pushes all generated project files to GitHub using the REST Contents API. */
+    class GitHubApiPusher : GitHubPusher {
+        override fun push(projectDir: File, config: GitHubPushConfig): Result<String> = runCatching {
+            val token = config.tokenProvider()?.trim().orEmpty()
+            require(token.isNotEmpty()) { "GitHub token missing (⚙ KEY me ghp_... token save karo)." }
+            val repo = config.repoFullName.trim().trim('/')
+            require(repo.contains('/')) { "Repo format 'owner/repo' hona chahiye." }
+            val files = projectDir.walkTopDown().filter { it.isFile }.toList()
+            require(files.isNotEmpty()) { "Push karne ke liye koi files nahi mili." }
+
+            var uploaded = 0
+            for (f in files) {
+                val rel = f.relativeTo(projectDir).path.replace('\\', '/')
+                val apiUrl = "https://api.github.com/repos/$repo/contents/${projectDir.name}/$rel"
+                val existingSha = fetchExistingSha(apiUrl, token, config.branch)
+                val payload = JSONObject().apply {
+                    put("message", "Add $rel from UltronApp")
+                    put("content", Base64.encodeToString(f.readBytes(), Base64.NO_WRAP))
+                    put("branch", config.branch)
+                    if (!existingSha.isNullOrBlank()) put("sha", existingSha)
+                }
+                val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "PUT"
+                    connectTimeout = 15000
+                    readTimeout = 20000
+                    doOutput = true
+                    setRequestProperty("Authorization", "Bearer $token")
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+                try {
+                    conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                    val code = conn.responseCode
+                    if (code !in 200..299) {
+                        val err = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty().take(160)
+                        throw IllegalStateException("GitHub HTTP $code on $rel: $err")
+                    }
+                    uploaded++
+                } finally {
+                    conn.disconnect()
+                }
+            }
+            "https://github.com/$repo (${uploaded} files pushed to ${config.branch})"
+        }
+
+        private fun fetchExistingSha(apiUrl: String, token: String, branch: String): String? {
+            return try {
+                val conn = (URL("$apiUrl?ref=$branch").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 10000
+                    readTimeout = 10000
+                    setRequestProperty("Authorization", "Bearer $token")
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                }
+                try {
+                    if (conn.responseCode !in 200..299) return null
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    JSONObject(body).optString("sha", "").ifBlank { null }
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
     }
 
-    private var pusher: GitHubPusher = PlaceholderPusher()
+    private var pusher: GitHubPusher = GitHubApiPusher()
 
     fun setPusher(pusher: GitHubPusher) { this.pusher = pusher }
 

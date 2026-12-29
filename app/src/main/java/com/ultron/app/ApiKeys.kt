@@ -13,6 +13,7 @@ object ApiKeys {
     const val KEY_GROQ = "groq_api_key"
     const val KEY_GROK = "grok_api_key"
     const val KEY_MISTRAL = "mistral_api_key"
+    const val KEY_GITHUB = "github_token"
 
     // Older builds used different prefs files / key names; migrate them once on read.
     private val LEGACY_FILES = arrayOf("ultron_api_keys", "ultron_keys", "api_keys", "ultron_settings")
@@ -55,4 +56,7 @@ object ApiKeys {
 
     fun getMistralKey(context: Context): String = read(context, KEY_MISTRAL, LEGACY_MISTRAL_KEYS)
     fun setMistralKey(context: Context, value: String) = write(context, KEY_MISTRAL, value)
+
+    fun getGitHubToken(context: Context): String = read(context, KEY_GITHUB, arrayOf("github_token", "gh_token"))
+    fun setGitHubToken(context: Context, value: String) = write(context, KEY_GITHUB, value)
 }

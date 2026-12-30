@@ -193,6 +193,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Wake and show Ultron directly over the lock screen for voice replies.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
         router = CommandRouter(this)
         // Pre-warm TTS immediately so the first voice reply starts with zero delay.
         UltronTts.init(applicationContext)
@@ -641,8 +646,8 @@ class MainActivity : AppCompatActivity() {
         val next = !Prefs.isAutoAnswerEnabled(this)
         Prefs.setAutoAnswerEnabled(this, next)
         addSystemMessage(
-            if (next) "Call Auto-Attend ON: incoming call par speaker + greeting chalega."
-            else "Call Auto-Attend OFF kar diya."
+            if (next) "Call Screening ON (CALL AUTO): incoming call par greeting + caller message capture chalega."
+            else "Call Screening OFF (CALL AUTO) kar diya — normal ringtone chalega."
         )
         updateBadgesOnly()
     }

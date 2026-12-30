@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.ContactsContract
 import android.telecom.TelecomManager
 import android.telephony.SmsManager
 import android.telephony.TelephonyManager
@@ -33,6 +34,8 @@ class CallHandler(private val context: Context) {
 
     companion object {
         private const val TAG = "UltronCallHandler"
+        const val DEFAULT_SCREENING_GREETING =
+            "Hello, main Lokesh ka AI assistant bol raha hoon. Woh abhi busy hain, aap apna message bata sakte hain."
         @Volatile var lastEvent: CallEvent? = null
         @Volatile var listener: CallEventListener? = null
         @Volatile private var lastIncomingNumber: String? = null
@@ -115,10 +118,43 @@ class CallHandler(private val context: Context) {
                 } catch (e: Exception) {
                     Log.w(TAG, "Speakerphone toggle failed: ${e.message}")
                 }
-                // Note: Android restricts direct cellular uplink audio injection for non-system apps;
-                // speakerphone + TTS plays Ultron's greeting near the microphone cleanly.
-                UltronTts.speak(context, Prefs.getCallGreeting(context))
+                // iPhone-style call screening: polite greeting, capture caller's message,
+                // end call cleanly and report a summary to the user.
+                val caller = lookupCallerName(context, lastIncomingNumber)
+                val greeting = Prefs.getCallGreeting(context).ifBlank { DEFAULT_SCREENING_GREETING }
+                val intent = Intent(UltronVoiceService.ACTION_SCREEN_CALL).apply {
+                    setPackage(context.packageName)
+                    putExtra(UltronVoiceService.EXTRA_CALLER_NAME, caller)
+                    putExtra(UltronVoiceService.EXTRA_CALL_GREETING, greeting)
+                }
+                try {
+                    ContextCompat.startForegroundService(context, intent)
+                    Log.i(TAG, "Call screening started for $caller")
+                } catch (e: Exception) {
+                    Log.w(TAG, "Call screening launch failed: ${e.message}")
+                    UltronTts.speak(context, greeting)
+                }
             }, 900L)
+        }
+
+        /** Resolves an incoming number to a contact display name when available. */
+        fun lookupCallerName(context: Context, number: String?): String {
+            if (number.isNullOrBlank()) return "Caller"
+            return try {
+                val uri = Uri.withAppendedPath(
+                    ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
+                    Uri.encode(number)
+                )
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME),
+                    null, null, null
+                )?.use { c ->
+                    if (c.moveToFirst()) c.getString(0).takeIf { !it.isNullOrBlank() } else null
+                } ?: number
+            } catch (_: Exception) {
+                number
+            }
         }
 
         private fun sendAutoBusySmsOnce(context: Context, number: String) {

@@ -52,6 +52,8 @@ class CommandRouter(private val context: Context) {
     val memoryManager = MemoryManager(context)
     val ultronMemory = UltronMemory(context)
     private val notesPrefs = context.getSharedPreferences("ultron_notes", Context.MODE_PRIVATE)
+    private val shortcutPrefs = context.getSharedPreferences("ultron_shortcuts", Context.MODE_PRIVATE)
+    private var shortcutDepth = 0
     val mediaEditor = MediaEditor(context)
     val freeMediaModels = FreeMediaModels()
     val callHandler = CallHandler(context)
@@ -212,7 +214,25 @@ Return ONLY the JSON array.
         val cmd = original.lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
         if (cmd.isEmpty()) return RouteResult("Kuch bolo na, main sun raha hoon.", isAction = false)
 
+        // User-defined fixed shortcuts run first; recursion guard prevents loops.
+        if (shortcutDepth == 0) {
+            val mapped = matchedShortcutAction(cmd)
+            if (mapped != null) {
+                shortcutDepth++
+                try {
+                    return route(mapped)
+                } finally {
+                    shortcutDepth--
+                }
+            }
+        }
+
         return when {
+            // Custom fixed command shortcuts (voice/chat management)
+            cmd.startsWith("shortcut add ") -> handleShortcutAdd(original)
+            cmd == "shortcut list" || cmd == "shortcuts" || cmd == "list shortcuts" -> handleShortcutList()
+            cmd.startsWith("shortcut delete ") || cmd.startsWith("shortcut remove ") -> handleShortcutDelete(original)
+
             // Feature #5: floating overlay bubble toggle
             isOverlayOnCommand(cmd) -> handleOverlayOn()
             isOverlayOffCommand(cmd) -> handleOverlayOff()
@@ -928,7 +948,7 @@ Return ONLY the JSON array.
         val hasAns = ContextCompat.checkSelfPermission(context, Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED
         val hasState = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
         return if (hasAns && hasState) {
-            RouteResult("Call auto-attend ON! Incoming call aate hi speaker par Ultron greeting bolega.", isAction = true)
+            RouteResult("Call Screening (CALL AUTO) ON! Incoming call par greeting bolega, caller ka message sun kar summary bataega.", isAction = true)
         } else {
             RouteResult("Call auto-attend ON kar diya, par ANSWER_PHONE_CALLS / READ_PHONE_STATE permission chahiye — screen par CALL chip dabao.", isAction = true)
         }
@@ -2079,6 +2099,78 @@ Choose HTML for websites/webpages, Python for scripts, JavaScript for JS request
             Log.w(TAG, "RSS parse failed: ${e.message}")
         }
         return out
+    }
+
+    // ---- Custom fixed command shortcuts (ultron_shortcuts JSON) ----
+
+    private fun loadShortcuts(): org.json.JSONObject = try {
+        org.json.JSONObject(shortcutPrefs.getString("shortcuts", "{}").orEmpty())
+    } catch (_: Exception) {
+        org.json.JSONObject()
+    }
+
+    private fun saveShortcuts(map: org.json.JSONObject) {
+        shortcutPrefs.edit().putString("shortcuts", map.toString()).apply()
+    }
+
+    private fun matchedShortcutAction(cmd: String): String? {
+        val map = loadShortcuts()
+        if (map.length() == 0) return null
+        val c = cmd.trim()
+        val exact = map.optString(c, "").trim()
+        if (exact.isNotBlank()) return exact
+        val padded = " $c "
+        var bestTrigger = ""
+        var bestAction = ""
+        val keys = map.keys()
+        while (keys.hasNext()) {
+            val t = keys.next().trim()
+            if (t.isEmpty()) continue
+            if (padded.contains(" $t ") && t.length > bestTrigger.length) {
+                bestTrigger = t
+                bestAction = map.optString(t, "").trim()
+            }
+        }
+        return bestAction.ifBlank { null }
+    }
+
+    private fun handleShortcutAdd(original: String): RouteResult {
+        val payload = original.substringAfter("shortcut add ", "").trim()
+        var parts = payload.split("=>", limit = 2)
+        if (parts.size < 2) parts = payload.split("->", limit = 2)
+        if (parts.size < 2) return RouteResult("Format: shortcut add <trigger> => <action>", isAction = true)
+        val trigger = parts[0].trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+        val action = parts[1].trim()
+        if (trigger.isBlank() || action.isBlank()) {
+            return RouteResult("Trigger aur action dono batao na.", isAction = true)
+        }
+        val map = loadShortcuts()
+        map.put(trigger, action)
+        saveShortcuts(map)
+        return RouteResult("Shortcut save ho gaya: '$trigger' => '$action'", isAction = true)
+    }
+
+    private fun handleShortcutList(): RouteResult {
+        val map = loadShortcuts()
+        if (map.length() == 0) {
+            return RouteResult("Abhi koi shortcut saved nahi hai. Bolo: shortcut add reels mode => instagram reels", isAction = true)
+        }
+        val lines = map.keys().asSequence().sorted().map { "$it => ${map.optString(it)}" }
+        return RouteResult("Mere shortcuts:\n" + lines.joinToString("\n"), isAction = true)
+    }
+
+    private fun handleShortcutDelete(original: String): RouteResult {
+        val payload = if (original.contains("shortcut delete ")) {
+            original.substringAfter("shortcut delete ", "")
+        } else original.substringAfter("shortcut remove ", "")
+        val trigger = payload.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+        val map = loadShortcuts()
+        if (trigger.isBlank() || map.optString(trigger, "").isBlank()) {
+            return RouteResult("'$trigger' naam ka shortcut nahi mila.", isAction = true)
+        }
+        map.remove(trigger)
+        saveShortcuts(map)
+        return RouteResult("Shortcut '$trigger' delete kar diya.", isAction = true)
     }
 
     // ---- Complex/multi-step command planning & ordered action execution ----

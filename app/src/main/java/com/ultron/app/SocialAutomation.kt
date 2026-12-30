@@ -83,21 +83,8 @@ class SocialAutomation : NotificationListenerService() {
         lastMessage = msg
         Log.i(TAG, "Notification from $pkg title=$title text=$text")
 
-        val activeEngine = engine ?: DefaultAutoReplyEngine { applicationContext }
-        if (!activeEngine.shouldReply(msg)) return
-
-        val senderKey = "$pkg|${title.orEmpty().lowercase()}"
-        val now = System.currentTimeMillis()
-        val prev = replyCooldown[senderKey] ?: 0L
-        if (now - prev < COOLDOWN_MS) return
-
-        val reply = activeEngine.buildReply(msg)?.trim().orEmpty()
-        if (reply.isEmpty()) return
-
-        if (sendNotificationQuickReply(notif, reply)) {
-            replyCooldown[senderKey] = now
-            Log.i(TAG, "Auto-reply sent to $pkg ($title): $reply")
-        }
+        // Permission-first: UltronNotificationService stores pendingReply and asks the user;
+        // CommandRouter sends only after explicit confirmation. Never auto-send here.
     }
 
     private fun sendNotificationQuickReply(notification: Notification, replyText: String): Boolean {

@@ -94,6 +94,7 @@ class UltronAccessibilityService : AccessibilityService() {
     fun doNotifications(): Boolean = performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
     fun doLockScreen(): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN) else false
     fun doScreenshot(): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT) else false
+    fun doPowerDialog(): Boolean = performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
 
     fun screenWidth(): Int = resources.displayMetrics.widthPixels
     fun screenHeight(): Int = resources.displayMetrics.heightPixels

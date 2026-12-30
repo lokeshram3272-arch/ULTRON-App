@@ -255,6 +255,14 @@ Return ONLY the JSON array.
             // Complex/multi-step sentences: Gemini plans a JSON action array, executed in order.
             isComplexMultiStepCommand(cmd, original) -> RouteResult("", isAction = false, isPending = true, isComplexRequest = true)
 
+            // Permission-first reply: send only after explicit user confirmation.
+            UltronNotificationService.pendingReply != null && isReplyConfirmationCommand(cmd) -> handleConfirmedReply()
+
+            // Power menu + Instagram Reels / YouTube Shorts combos
+            isPowerMenuCommand(cmd) -> handlePowerMenu()
+            isInstagramReelsCommand(cmd) -> handleOpenAndTapCombo("Instagram", "Reels")
+            isYouTubeShortsCommand(cmd) -> handleOpenAndTapCombo("YouTube", "Shorts")
+
             // 1) App launcher
             cmd in listOf("all apps", "list apps", "apps list", "sab apps", "saare apps") -> {
                 val apps = appLauncher.getAllInstalledApps()
@@ -946,10 +954,116 @@ Return ONLY the JSON array.
         if (!hasSms) notes.add("SEND_SMS allow karo (REPLY chip)")
         if (!nlEnabled) notes.add("NL ON karo (Notification Access)")
         return if (notes.isEmpty()) {
-            RouteResult("Auto-reply ON! Missed/busy call par SMS aur WhatsApp/SMS notifications par auto-reply jayega.", isAction = true)
+            RouteResult("Auto-reply ON! Normal DM aane par pehle permission lunga, phir Gemini se reply bhejunga.", isAction = true)
         } else {
             RouteResult("Auto-reply ON kar diya. Poori tarah chalne ke liye: ${notes.joinToString(" aur ")}.", isAction = true)
         }
+    }
+
+    private fun isReplyConfirmationCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        return listOf(
+            "haan bhej do", "हाँ भेज दो", "हां भेज दो", "han bhej do",
+            "yes send", "reply kar do", "haan reply kar do"
+        ).any { c.contains(it) }
+    }
+
+    /** Generates a short friendly Hinglish reply via Gemini/providers and sends ONLY after user confirmation. */
+    private fun handleConfirmedReply(): RouteResult {
+        val pending = UltronNotificationService.pendingReply
+            ?: return RouteResult("Abhi koi pending reply nahi hai.", isAction = true)
+        val prompt = "You are Ultron replying to a direct message on ${pending.packageName}. " +
+            "${pending.senderName} wrote: \"${pending.messageText}\". " +
+            "Write ONE short, friendly, natural Hinglish reply (max 15 words). " +
+            "No quotes, no markdown, no explanation."
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var generated = ""
+        Thread {
+            for (provider in activeProviders()) {
+                try {
+                    val res = callProvider(
+                        provider,
+                        prompt,
+                        codeMode = true,
+                        codeSystem = "You write short friendly Hinglish chat replies only."
+                    )
+                    val text = res.text?.trim().orEmpty()
+                    if (res.success && text.isNotEmpty()) {
+                        generated = sanitizeRefusal(text).replace(Regex("^[\"']|[\"']$"), "").trim()
+                        break
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Reply generation failed (${provider.name}): ${e.message}")
+                }
+            }
+            latch.countDown()
+        }.start()
+        try {
+            latch.await(20, java.util.concurrent.TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+        }
+        val reply = generated.ifBlank { "Theek hai bhai, thodi der baat karte hain! 😊" }
+        val sent = UltronNotificationService.sendPendingReply(reply)
+        return RouteResult(
+            if (sent) "Theek hai, ${pending.senderName} ko reply bhej diya: '$reply'"
+            else "Reply bhejne me issue aaya — notification action abhi available nahi hai.",
+            isAction = true
+        )
+    }
+
+    private fun isPowerMenuCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        return listOf(
+            "power menu", "power button", "phone band karne ka option",
+            "पावर मेन्यू", "पावर बटन", "फ़ोन बंद करने का ऑप्शन", "फोन बंद करने का ऑप्शन"
+        ).any { c.contains(it) }
+    }
+
+    private fun handlePowerMenu(): RouteResult {
+        val svc = requireAccessibilityService("power menu")
+            ?: return RouteResult(accessibilityUnavailableMessage("power menu"), isAction = true)
+        val ok = try { svc.doPowerDialog() } catch (e: Exception) {
+            Log.w(TAG, "Power dialog failed: ${e.message}")
+            false
+        }
+        return RouteResult(
+            if (ok) "Lo, power menu khol diya." else "Power menu abhi nahi khul paya, phir se try karo na.",
+            isAction = true
+        )
+    }
+
+    private fun isInstagramReelsCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        return listOf(
+            "instagram reels", "insta reels", "instagram khol kar reels",
+            "instagram kholo reels", "इंस्टाग्राम रील्स"
+        ).any { c.contains(it) }
+    }
+
+    private fun isYouTubeShortsCommand(cmd: String): Boolean {
+        val c = " ${cmd.trim()} "
+        return listOf(
+            "youtube shorts", "yt shorts", "youtube khol kar shorts",
+            "यूट्यूब शॉर्ट्स"
+        ).any { c.contains(it) }
+    }
+
+    private fun handleOpenAndTapCombo(appQuery: String, tabText: String): RouteResult {
+        val svc = requireAccessibilityService("$tabText kholne ke liye")
+            ?: return RouteResult(accessibilityUnavailableMessage("$tabText kholne ke liye"), isAction = true)
+        val opened = appLauncher.openApp(appQuery)
+        if (opened.contains("nahi mila", ignoreCase = true) || opened.contains("error", ignoreCase = true)) {
+            return RouteResult(opened, isAction = true)
+        }
+        Thread {
+            try { Thread.sleep(1800L) } catch (_: InterruptedException) { return@Thread }
+            val ok = try { svc.clickNodeByText(tabText) } catch (e: Exception) {
+                Log.w(TAG, "Combo tap '$tabText' failed: ${e.message}")
+                false
+            }
+            Log.i(TAG, "Combo $appQuery -> $tabText click: $ok")
+        }.start()
+        return RouteResult("Lo, $appQuery khol kar $tabText par ja raha hoon.", isAction = true)
     }
 
     private fun isSetAutoReplyMessageCommand(cmd: String): Boolean =

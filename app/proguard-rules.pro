@@ -1,2 +1,2 @@
-# Ultron keep rules (expand as needed)
--keep class com.ultron.app.** { *; }
+# Keep Aether app classes
+-keep class com.aether.app.** { *; }

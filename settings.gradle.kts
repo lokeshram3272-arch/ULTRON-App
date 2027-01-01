@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "UltronApp"
+rootProject.name = "Aether"
 include(":app")

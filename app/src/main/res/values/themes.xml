@@ -1,12 +1,13 @@
-<resources xmlns:tools="http://schemas.android.com/tools">
-    <style name="Theme.Ultron" parent="Theme.MaterialComponents.DayNight.NoActionBar">
-        <item name="colorPrimary">#00A8E8</item>
-        <item name="colorPrimaryVariant">#0086BA</item>
-        <item name="colorOnPrimary">#000000</item>
-        <item name="colorSecondary">#00E5FF</item>
-        <item name="android:statusBarColor">#0D0F18</item>
-        <item name="android:navigationBarColor">#0D0F18</item>
-        <item name="android:windowBackground">#0D0F18</item>
-        <item name="android:textColor">#FFFFFF</item>
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Aether" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/aether_cyan</item>
+        <item name="colorOnPrimary">@color/aether_bg</item>
+        <item name="colorSecondary">@color/aether_indigo</item>
+        <item name="android:statusBarColor">@color/aether_bg</item>
+        <item name="android:navigationBarColor">@color/aether_bg</item>
+        <item name="android:windowBackground">@color/aether_bg</item>
+        <item name="android:textColor">@color/aether_text_primary</item>
+        <item name="android:windowLightStatusBar">false</item>
     </style>
 </resources>

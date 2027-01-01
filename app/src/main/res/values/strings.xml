@@ -1,4 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Ultron V2</string>
-    <string name="accessibility_service_description">Ultron automation service to help open apps, scroll, and assist hands-free.</string>
+    <string name="app_name">Aether</string>
+    <string name="aether_title">AETHER</string>
+    <string name="status_online">NEURAL LINK • ONLINE</string>
+    <string name="status_thinking">SYNTHESIZING RESPONSE...</string>
+    <string name="input_hint">Aether se kuch bhi poochho...</string>
+    <string name="thinking_text">Soch raha hoon...</string>
+    <string name="clear_chat_desc">New chat</string>
+    <string name="send_desc">Send message</string>
+    <string name="bot_badge">AETHER</string>
+    <string name="error_badge">SYSTEM ALERT</string>
+    <string name="welcome_message">Hey! Main Aether hoon. Kuch bhi poochho — coding, ideas, ya daily sawaal. Kaise help karun?</string>
 </resources>

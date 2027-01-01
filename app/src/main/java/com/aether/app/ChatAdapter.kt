@@ -1,5 +1,7 @@
 package com.aether.app
 
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -12,10 +14,12 @@ import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 
 /**
- * Smooth RecyclerView adapter rendering user gradient bubbles, dark slate bot bubbles,
- * clear error bubbles, and the animated "Soch raha hoon..." loading bubble.
+ * Smooth RecyclerView adapter with directional slide-in/fade-in message animations,
+ * glowing thinking indicator, and one-tap Settings action for missing API keys.
  */
-class ChatAdapter : ListAdapter<ChatMessage, RecyclerView.ViewHolder>(DiffCallback) {
+class ChatAdapter(
+    private val onOpenSettingsClick: () -> Unit
+) : ListAdapter<ChatMessage, RecyclerView.ViewHolder>(DiffCallback) {
 
     private var lastAnimatedPosition = -1
 
@@ -42,7 +46,8 @@ class ChatAdapter : ListAdapter<ChatMessage, RecyclerView.ViewHolder>(DiffCallba
                 inflater.inflate(R.layout.item_message_loading, parent, false)
             )
             else -> BotViewHolder(
-                inflater.inflate(R.layout.item_message_bot, parent, false)
+                inflater.inflate(R.layout.item_message_bot, parent, false),
+                onOpenSettingsClick
             )
         }
     }
@@ -54,18 +59,20 @@ class ChatAdapter : ListAdapter<ChatMessage, RecyclerView.ViewHolder>(DiffCallba
             is BotViewHolder -> holder.bind(item)
             is LoadingViewHolder -> holder.bind(item)
         }
-        animateEntryIfNew(holder.itemView, position)
+        animateEntryIfNew(holder.itemView, position, item.sender)
     }
 
-    private fun animateEntryIfNew(view: View, position: Int) {
+    private fun animateEntryIfNew(view: View, position: Int, sender: ChatMessage.Sender) {
         if (position <= lastAnimatedPosition) return
         lastAnimatedPosition = position
         view.alpha = 0f
-        view.translationY = 18f
+        view.translationY = 20f
+        view.translationX = if (sender == ChatMessage.Sender.USER) 36f else -36f
         view.animate()
             .alpha(1f)
+            .translationX(0f)
             .translationY(0f)
-            .setDuration(220L)
+            .setDuration(260L)
             .setInterpolator(DecelerateInterpolator())
             .start()
     }
@@ -73,7 +80,11 @@ class ChatAdapter : ListAdapter<ChatMessage, RecyclerView.ViewHolder>(DiffCallba
     override fun onViewDetachedFromWindow(holder: RecyclerView.ViewHolder) {
         holder.itemView.animate().cancel()
         holder.itemView.alpha = 1f
+        holder.itemView.translationX = 0f
         holder.itemView.translationY = 0f
+        if (holder is LoadingViewHolder) {
+            holder.stopPulse()
+        }
         super.onViewDetachedFromWindow(holder)
     }
 
@@ -87,11 +98,15 @@ class ChatAdapter : ListAdapter<ChatMessage, RecyclerView.ViewHolder>(DiffCallba
         }
     }
 
-    private class BotViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
+    private class BotViewHolder(
+        itemView: View,
+        private val onOpenSettingsClick: () -> Unit
+    ) : RecyclerView.ViewHolder(itemView) {
         private val bubbleContainer: LinearLayout = itemView.findViewById(R.id.bubbleContainer)
         private val badgeDot: View = itemView.findViewById(R.id.badgeDot)
         private val tvSenderBadge: TextView = itemView.findViewById(R.id.tvSenderBadge)
         private val tvMessage: TextView = itemView.findViewById(R.id.tvMessage)
+        private val btnBubbleAction: TextView = itemView.findViewById(R.id.btnBubbleAction)
         private val tvTimestamp: TextView = itemView.findViewById(R.id.tvTimestamp)
 
         fun bind(item: ChatMessage) {
@@ -121,16 +136,38 @@ class ChatAdapter : ListAdapter<ChatMessage, RecyclerView.ViewHolder>(DiffCallba
             )
             tvMessage.text = item.text
             tvTimestamp.text = item.timestamp
+
+            if (item.actionOpenSettings) {
+                btnBubbleAction.visibility = View.VISIBLE
+                btnBubbleAction.setOnClickListener { onOpenSettingsClick() }
+            } else {
+                btnBubbleAction.visibility = View.GONE
+                btnBubbleAction.setOnClickListener(null)
+            }
         }
     }
 
     private class LoadingViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val tvLoading: TextView = itemView.findViewById(R.id.tvLoading)
+        private var pulseAnimator: ObjectAnimator? = null
 
         fun bind(item: ChatMessage) {
             tvLoading.text = item.text.ifBlank {
                 itemView.context.getString(R.string.thinking_text)
             }
+            stopPulse()
+            pulseAnimator = ObjectAnimator.ofFloat(tvLoading, View.ALPHA, 0.55f, 1f).apply {
+                duration = 700L
+                repeatMode = ValueAnimator.REVERSE
+                repeatCount = ValueAnimator.INFINITE
+                start()
+            }
+        }
+
+        fun stopPulse() {
+            pulseAnimator?.cancel()
+            pulseAnimator = null
+            tvLoading.alpha = 1f
         }
     }
 

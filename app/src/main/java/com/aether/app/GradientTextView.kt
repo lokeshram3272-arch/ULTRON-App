@@ -8,7 +8,7 @@ import android.util.AttributeSet
 import androidx.appcompat.widget.AppCompatTextView
 
 /**
- * Renders the header title with a cyan-to-indigo horizontal gradient shader.
+ * Renders the header title with a cyan-to-electric-blue-to-violet horizontal gradient shader.
  */
 class GradientTextView @JvmOverloads constructor(
     context: Context,
@@ -44,9 +44,9 @@ class GradientTextView @JvmOverloads constructor(
             0f,
             intArrayOf(
                 Color.rgb(165, 243, 252),
-                Color.rgb(0, 212, 255),
+                Color.rgb(0, 229, 255),
                 Color.rgb(59, 130, 246),
-                Color.rgb(129, 140, 248)
+                Color.rgb(167, 139, 250)
             ),
             null,
             Shader.TileMode.CLAMP

@@ -1,18 +1,18 @@
 # Aether
 
-Sleek, futuristic dark-mode Android AI assistant (`com.aether.app`, minSdk 26, targetSdk 34) built with Kotlin, Views/XML, and OkHttp.
+Sleek, futuristic dark-mode Android AI HUD & Assistant (`com.aether.app`, minSdk 26, targetSdk 34) built with Kotlin, Views/XML, and OkHttp.
 
 ## Features
-- **Futuristic Dark UI**: Deep `#070B14` dark background, animated glowing cyan-blue `AetherOrbView` header orb, cyan-to-indigo gradient `"AETHER"` title, blue-indigo user bubbles, `#131C31` bordered bot bubbles, and rounded bottom input bar.
-- **Direct Gemini API Brain**: Connects directly via OkHttp to:
+- **Interactive AI Core HUD**: Deep `#050811` space-dark backdrop (`AetherHudBackdropView`), interactive 3D-like counter-rotating orb (`AetherOrbView`) that speeds up while thinking, status chips (`AETHER CORE`, `NEURAL LINK • ONLINE`), and cyan-to-violet `"AETHER"` gradient title.
+- **Quick Action Dashboard**: Dark glassmorphism quick-command cards with glowing cyan/blue/violet borders (`Ask Anything`, `Code Helper`, `Daily Planner`, `Store Manager`) when starting a session.
+- **In-App Settings (`SharedPreferences`)**: Tap the Settings gear icon in the top bar to paste and save your Gemini API key locally — no hardcoded key needed.
+- **Floating Glassmorphism Input Dock**: Focus-reactive neon border glow and pulsing Send button.
+- **Direct Gemini REST Brain**: Connects asynchronously via OkHttp to:
   `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=API_KEY`
-- **Multi-turn Async Chat**: Executes network calls on background threads, updates the chat UI smoothly on the main thread with an animated `"Soch raha hoon..."` loading indicator, and shows clear error messages in chat if an API call fails.
+  with smooth slide+fade message animations, `"Soch raha hoon..."` loading indicator, and clear error bubbles.
 
-## Setup
-1. Open `app/src/main/java/com/aether/app/MainActivity.kt`.
-2. Replace `"PASTE_YOUR_GEMINI_API_KEY_HERE"` in `GEMINI_API_KEY` at the top of the file with your Gemini API key.
-3. Build locally:
-   ```bash
-   gradle assembleDebug
-   ```
-   Or push to `main` to build the debug APK automatically via `.github/workflows/build.yml` (artifact: `aether-debug-apk`).
+## Build
+Push to `main` to build automatically via `.github/workflows/build.yml` (artifact: `aether-debug-apk`), or run locally with Gradle:
+```bash
+gradle assembleDebug
+```

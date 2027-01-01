@@ -4,6 +4,7 @@ import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RadialGradient
@@ -12,12 +13,14 @@ import android.graphics.Shader
 import android.graphics.SweepGradient
 import android.util.AttributeSet
 import android.view.View
+import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import kotlin.math.PI
 import kotlin.math.sin
 
 /**
- * Custom futuristic glowing cyan-blue orb with continuous breathing pulse and orbital energy ring.
+ * Interactive 3D-like pulsing AI Core orb with multi-orbital energy rings and tap shockwave.
+ * Speeds up dynamically when [setThinking] is active and pulses softly when Online.
  */
 class AetherOrbView @JvmOverloads constructor(
     context: Context,
@@ -27,26 +30,41 @@ class AetherOrbView @JvmOverloads constructor(
 
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
     }
+    private val outerDashedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
     private val innerHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(190, 224, 252, 255)
+        color = Color.argb(215, 232, 253, 255)
+    }
+    private val ripplePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
     }
 
-    private val ringBounds = RectF()
+    private val innerRingBounds = RectF()
+    private val outerRingBounds = RectF()
     private val ringMatrix = Matrix()
-    private var ringShader: SweepGradient? = null
+    private val outerMatrix = Matrix()
+
+    private var innerRingShader: SweepGradient? = null
+    private var outerRingShader: SweepGradient? = null
 
     private var centerX = 0f
     private var centerY = 0f
     private var baseRadius = 0f
     private var phase = 0f
+    private var tapPulseFraction = 0f
     private var isThinking = false
 
     private val animator = ValueAnimator.ofFloat(0f, 1f).apply {
-        duration = 2400L
+        duration = IDLE_DURATION_MS
         repeatCount = ValueAnimator.INFINITE
         repeatMode = ValueAnimator.RESTART
         interpolator = LinearInterpolator()
@@ -56,12 +74,28 @@ class AetherOrbView @JvmOverloads constructor(
         }
     }
 
-    /** Switches between calm idle pulse and faster energized thinking state. */
+    private var tapAnimator: ValueAnimator? = null
+
+    /** Switches between calm soft glow (Online) and high-energy faster rotation (Thinking...). */
     fun setThinking(thinking: Boolean) {
         if (isThinking == thinking) return
         isThinking = thinking
-        animator.duration = if (thinking) 1100L else 2400L
+        animator.duration = if (thinking) THINKING_DURATION_MS else IDLE_DURATION_MS
         invalidate()
+    }
+
+    /** Triggers an expanding energy shockwave when the user taps the AI Core orb. */
+    fun triggerTapPulse() {
+        tapAnimator?.cancel()
+        tapAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 620L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener {
+                tapPulseFraction = it.animatedFraction
+                invalidate()
+            }
+            start()
+        }
     }
 
     override fun onAttachedToWindow() {
@@ -86,6 +120,7 @@ class AetherOrbView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         animator.cancel()
+        tapAnimator?.cancel()
         super.onDetachedFromWindow()
     }
 
@@ -97,56 +132,94 @@ class AetherOrbView @JvmOverloads constructor(
         centerY = h / 2f
         baseRadius = minOf(w, h) * 0.5f
 
-        val outerGlowRadius = baseRadius * 0.98f
         glowPaint.shader = RadialGradient(
             centerX,
             centerY,
-            outerGlowRadius,
+            baseRadius * 0.98f,
             intArrayOf(
-                Color.argb(175, 0, 229, 255),
-                Color.argb(95, 37, 99, 235),
-                Color.argb(25, 79, 70, 229),
+                Color.argb(180, 0, 229, 255),
+                Color.argb(105, 37, 99, 235),
+                Color.argb(55, 139, 92, 246),
                 Color.TRANSPARENT
             ),
-            floatArrayOf(0.18f, 0.52f, 0.78f, 1f),
+            floatArrayOf(0.15f, 0.48f, 0.76f, 1f),
             Shader.TileMode.CLAMP
         )
 
-        val coreRadius = baseRadius * 0.46f
+        val coreRadius = baseRadius * 0.44f
         corePaint.shader = RadialGradient(
-            centerX - coreRadius * 0.18f,
-            centerY - coreRadius * 0.18f,
-            coreRadius * 1.1f,
+            centerX - coreRadius * 0.28f,
+            centerY - coreRadius * 0.28f,
+            coreRadius * 1.25f,
             intArrayOf(
-                Color.rgb(224, 252, 255),
+                Color.rgb(232, 253, 255),
                 Color.rgb(0, 212, 255),
                 Color.rgb(37, 99, 235),
-                Color.rgb(17, 28, 58)
+                Color.rgb(30, 27, 75)
             ),
-            floatArrayOf(0f, 0.42f, 0.80f, 1f),
+            floatArrayOf(0f, 0.36f, 0.74f, 1f),
             Shader.TileMode.CLAMP
         )
 
-        val ringRadius = baseRadius * 0.68f
-        ringBounds.set(
-            centerX - ringRadius,
-            centerY - ringRadius,
-            centerX + ringRadius,
-            centerY + ringRadius
+        rimPaint.strokeWidth = (baseRadius * 0.04f).coerceAtLeast(1.5f)
+        rimPaint.shader = SweepGradient(
+            centerX,
+            centerY,
+            intArrayOf(
+                Color.argb(200, 165, 243, 252),
+                Color.argb(140, 139, 92, 246),
+                Color.argb(60, 37, 99, 235),
+                Color.argb(200, 165, 243, 252)
+            ),
+            null
         )
-        ringPaint.strokeWidth = (baseRadius * 0.09f).coerceAtLeast(2.2f)
-        ringShader = SweepGradient(
+
+        val innerRingRadius = baseRadius * 0.62f
+        innerRingBounds.set(
+            centerX - innerRingRadius,
+            centerY - innerRingRadius,
+            centerX + innerRingRadius,
+            centerY + innerRingRadius
+        )
+        ringPaint.strokeWidth = (baseRadius * 0.075f).coerceAtLeast(2.2f)
+        innerRingShader = SweepGradient(
             centerX,
             centerY,
             intArrayOf(
                 Color.TRANSPARENT,
-                Color.argb(210, 0, 229, 255),
-                Color.argb(220, 99, 102, 241),
+                Color.argb(225, 0, 229, 255),
+                Color.argb(230, 139, 92, 246),
                 Color.TRANSPARENT
             ),
-            floatArrayOf(0.0f, 0.35f, 0.70f, 1.0f)
+            floatArrayOf(0.0f, 0.38f, 0.72f, 1.0f)
         )
-        ringPaint.shader = ringShader
+        ringPaint.shader = innerRingShader
+
+        val outerRingRadius = baseRadius * 0.80f
+        outerRingBounds.set(
+            centerX - outerRingRadius,
+            centerY - outerRingRadius,
+            centerX + outerRingRadius,
+            centerY + outerRingRadius
+        )
+        outerDashedPaint.strokeWidth = (baseRadius * 0.045f).coerceAtLeast(1.5f)
+        outerDashedPaint.pathEffect = DashPathEffect(
+            floatArrayOf(baseRadius * 0.24f, baseRadius * 0.16f),
+            0f
+        )
+        outerRingShader = SweepGradient(
+            centerX,
+            centerY,
+            intArrayOf(
+                Color.argb(30, 56, 189, 248),
+                Color.argb(190, 56, 189, 248),
+                Color.argb(190, 168, 85, 247),
+                Color.argb(30, 56, 189, 248)
+            ),
+            null
+        )
+        outerDashedPaint.shader = outerRingShader
+        ripplePaint.strokeWidth = (baseRadius * 0.055f).coerceAtLeast(1.8f)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -154,31 +227,61 @@ class AetherOrbView @JvmOverloads constructor(
         if (baseRadius <= 0f) return
 
         val wave = (sin(phase * 2.0 * PI) + 1.0).toFloat() * 0.5f
-        val pulseScale = if (isThinking) 0.88f + wave * 0.16f else 0.90f + wave * 0.10f
+        val haloScale = if (isThinking) 0.88f + wave * 0.16f else 0.90f + wave * 0.09f
 
-        glowPaint.alpha = if (isThinking) (175 + (wave * 80).toInt()) else (130 + (wave * 70).toInt())
+        // Ambient 3D halo
+        glowPaint.alpha = if (isThinking) (185 + (wave * 70).toInt()) else (120 + (wave * 60).toInt())
         canvas.save()
-        canvas.scale(pulseScale, pulseScale, centerX, centerY)
+        canvas.scale(haloScale, haloScale, centerX, centerY)
         canvas.drawCircle(centerX, centerY, baseRadius * 0.96f, glowPaint)
         canvas.restore()
 
-        ringShader?.let { shader ->
+        // Counter-rotating outer HUD telemetry ring
+        outerRingShader?.let { shader ->
+            outerMatrix.setRotate(-phase * 360f, centerX, centerY)
+            shader.setLocalMatrix(outerMatrix)
+        }
+        outerDashedPaint.alpha = if (isThinking) 245 else 155
+        canvas.drawArc(outerRingBounds, 0f, 360f, false, outerDashedPaint)
+
+        // Forward-rotating inner plasma ring
+        innerRingShader?.let { shader ->
             ringMatrix.setRotate(phase * 360f, centerX, centerY)
             shader.setLocalMatrix(ringMatrix)
         }
-        ringPaint.alpha = if (isThinking) 245 else 185
-        canvas.drawArc(ringBounds, 0f, 360f, false, ringPaint)
+        ringPaint.alpha = if (isThinking) 250 else 190
+        canvas.drawArc(innerRingBounds, 0f, 360f, false, ringPaint)
 
-        val coreScale = 0.95f + wave * (if (isThinking) 0.10f else 0.06f)
+        // 3D core sphere + specular highlight + subtle rim light
+        val coreScale = 0.94f + wave * (if (isThinking) 0.10f else 0.05f)
         canvas.save()
         canvas.scale(coreScale, coreScale, centerX, centerY)
-        canvas.drawCircle(centerX, centerY, baseRadius * 0.46f, corePaint)
+        val coreRadius = baseRadius * 0.44f
+        canvas.drawCircle(centerX, centerY, coreRadius, corePaint)
+        canvas.drawCircle(centerX, centerY, coreRadius, rimPaint)
         canvas.drawCircle(
-            centerX - baseRadius * 0.12f,
-            centerY - baseRadius * 0.12f,
-            baseRadius * 0.10f,
+            centerX - baseRadius * 0.13f,
+            centerY - baseRadius * 0.13f,
+            baseRadius * 0.09f,
             innerHighlightPaint
         )
         canvas.restore()
+
+        // Tap shockwave ripple
+        if (tapPulseFraction > 0f && tapPulseFraction < 1f) {
+            val rippleRadius = baseRadius * (0.45f + tapPulseFraction * 0.52f)
+            ripplePaint.color = Color.argb(
+                ((1f - tapPulseFraction) * 210).toInt(),
+                0,
+                229,
+                255
+            )
+            canvas.drawCircle(centerX, centerY, rippleRadius, ripplePaint)
+        }
+    }
+
+    private companion object {
+        const val IDLE_DURATION_MS = 2600L
+        const val THINKING_DURATION_MS = 950L
     }
 }

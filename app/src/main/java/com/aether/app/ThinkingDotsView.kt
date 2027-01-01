@@ -12,7 +12,7 @@ import kotlin.math.PI
 import kotlin.math.sin
 
 /**
- * Three-dot staggered pulse indicator displayed inside the "Soch raha hoon..." loading bubble.
+ * Glowing three-dot wave indicator displayed inside the "Soch raha hoon..." thinking bubble.
  */
 class ThinkingDotsView @JvmOverloads constructor(
     context: Context,
@@ -20,14 +20,18 @@ class ThinkingDotsView @JvmOverloads constructor(
     defStyleAttr: Int = 0
 ) : View(context, attrs, defStyleAttr) {
 
-    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(0, 229, 255)
-    }
+    private val dotColors = intArrayOf(
+        Color.rgb(0, 229, 255),
+        Color.rgb(59, 130, 246),
+        Color.rgb(167, 139, 250)
+    )
 
+    private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var phase = 0f
 
     private val animator = ValueAnimator.ofFloat(0f, 1f).apply {
-        duration = 1050L
+        duration = 1000L
         repeatCount = ValueAnimator.INFINITE
         repeatMode = ValueAnimator.RESTART
         interpolator = LinearInterpolator()
@@ -67,15 +71,22 @@ class ThinkingDotsView @JvmOverloads constructor(
         if (width <= 0 || height <= 0) return
 
         val cy = height / 2f
-        val baseRadius = (height * 0.21f).coerceAtLeast(3f)
+        val baseRadius = (height * 0.19f).coerceAtLeast(3f)
         val spacing = width / 3f
 
         for (i in 0 until 3) {
             val shifted = (phase + i * 0.22f) % 1f
             val wave = (sin(shifted * 2.0 * PI) + 1.0).toFloat() * 0.5f
-            val radius = baseRadius * (0.72f + wave * 0.45f)
-            dotPaint.alpha = 95 + (wave * 160).toInt()
+            val radius = baseRadius * (0.72f + wave * 0.48f)
             val cx = spacing * (i + 0.5f)
+            val color = dotColors[i]
+
+            haloPaint.color = color
+            haloPaint.alpha = (35 + wave * 75).toInt()
+            canvas.drawCircle(cx, cy, radius * 1.9f, haloPaint)
+
+            dotPaint.color = color
+            dotPaint.alpha = (115 + wave * 140).toInt()
             canvas.drawCircle(cx, cy, radius, dotPaint)
         }
     }

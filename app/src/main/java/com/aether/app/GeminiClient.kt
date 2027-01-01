@@ -23,15 +23,13 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Lightweight asynchronous Gemini REST client powered by OkHttp.
- * Builds payloads on a background thread and always dispatches results to the main thread.
+ * Reads user-configured API keys via SharedPreferences (passed in) and dispatches callbacks on main thread.
  */
 object GeminiClient {
 
     private const val MODEL_NAME = "gemini-3.5-flash-lite"
     private const val BASE_URL =
         "https://generativelanguage.googleapis.com/v1beta/models/$MODEL_NAME:generateContent"
-
-    private const val PLACEHOLDER_KEY = "PASTE_YOUR_GEMINI_API_KEY_HERE"
 
     private const val SYSTEM_INSTRUCTION = """
 You are Aether, a sleek, intelligent, friendly futuristic AI assistant.
@@ -52,7 +50,6 @@ Never invent live news, weather, or facts you don't know; state clearly when uns
 
     /**
      * Sends a multi-turn chat message asynchronously and invokes callbacks on the main thread.
-     * Provides a cancellable [Call] handle via [onCallCreated].
      */
     fun sendMessage(
         context: Context,
@@ -61,13 +58,14 @@ Never invent live news, weather, or facts you don't know; state clearly when uns
         userMessage: String,
         onCallCreated: (Call) -> Unit = {},
         onSuccess: (String) -> Unit,
-        onError: (String) -> Unit
+        onError: (message: String, isMissingKey: Boolean) -> Unit
     ) {
         val trimmedKey = apiKey.trim()
-        if (trimmedKey.isBlank() || trimmedKey == PLACEHOLDER_KEY) {
+        if (trimmedKey.isBlank()) {
             postToMain {
                 onError(
-                    "Gemini API key set nahi hai.\nMainActivity.kt ke top par GEMINI_API_KEY me apni API key paste karo."
+                    "Gemini API key abhi set nahi hai.\nUpar Settings icon par tap karke apni API key save karo.",
+                    true
                 )
             }
             return
@@ -75,13 +73,13 @@ Never invent live news, weather, or facts you don't know; state clearly when uns
 
         val prompt = userMessage.trim()
         if (prompt.isBlank()) {
-            postToMain { onError("Message khali hai. Kuch type karke bhejo.") }
+            postToMain { onError("Message khali hai. Kuch type karke bhejo.", false) }
             return
         }
 
         if (!isNetworkAvailable(context)) {
             postToMain {
-                onError("Internet connection nahi mila. Wi-Fi ya mobile data check karo.")
+                onError("Internet connection nahi mila. Wi-Fi ya mobile data check karo.", false)
             }
             return
         }
@@ -105,7 +103,7 @@ Never invent live news, weather, or facts you don't know; state clearly when uns
                     override fun onFailure(call: Call, e: IOException) {
                         if (call.isCanceled()) return
                         val readable = formatNetworkException(e)
-                        postToMain { onError(readable) }
+                        postToMain { onError(readable, false) }
                     }
 
                     override fun onResponse(call: Call, response: Response) {
@@ -117,14 +115,17 @@ Never invent live news, weather, or facts you don't know; state clearly when uns
                             val rawBody = res.body?.string().orEmpty()
                             if (!res.isSuccessful) {
                                 val errorMsg = formatHttpError(res.code, rawBody)
-                                postToMain { onError(errorMsg) }
+                                postToMain { onError(errorMsg, res.code == 401 || res.code == 403) }
                                 return
                             }
                             parseGeminiReply(rawBody).fold(
                                 onSuccess = { reply -> postToMain { onSuccess(reply) } },
                                 onFailure = { err ->
                                     postToMain {
-                                        onError(err.message ?: "Gemini response parse nahi ho saka.")
+                                        onError(
+                                            err.message ?: "Gemini response parse nahi ho saka.",
+                                            false
+                                        )
                                     }
                                 }
                             )
@@ -133,7 +134,10 @@ Never invent live news, weather, or facts you don't know; state clearly when uns
                 })
             } catch (t: Throwable) {
                 postToMain {
-                    onError("Request prepare karte waqt error aaya: ${t.localizedMessage ?: t.javaClass.simpleName}")
+                    onError(
+                        "Request prepare karte waqt error aaya: ${t.localizedMessage ?: t.javaClass.simpleName}",
+                        false
+                    )
                 }
             }
         }

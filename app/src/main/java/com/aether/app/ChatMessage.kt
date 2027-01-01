@@ -12,7 +12,8 @@ data class ChatMessage(
     val id: Long,
     val sender: Sender,
     val text: String,
-    val timestamp: String = currentTimestamp()
+    val timestamp: String = currentTimestamp(),
+    val actionOpenSettings: Boolean = false
 ) {
     enum class Sender {
         USER,

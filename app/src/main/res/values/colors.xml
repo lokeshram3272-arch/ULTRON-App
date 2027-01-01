@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="aether_bg">#050507</color>
-    <color name="aether_sheet_bg">#F209070A</color>
-    <color name="aether_bot_bubble">#110C0F</color>
-    <color name="aether_bot_border">#38161E</color>
+    <color name="aether_bg">#000000</color>
+    <color name="aether_bg_amoled">#050507</color>
+    <color name="aether_sheet_bg">#F4070507</color>
+    <color name="aether_bot_bubble">#110B0E</color>
+    <color name="aether_bot_border">#3A151D</color>
     <color name="aether_error_bubble">#240A0F</color>
     <color name="aether_error_border">#99FF4D4D</color>
     <color name="aether_crimson">#FF1E2D</color>

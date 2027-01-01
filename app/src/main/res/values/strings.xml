@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Aether</string>
-    <string name="hud_tag_online">AETHER // ONLINE</string>
-    <string name="hud_tag_listening">AETHER // LISTENING</string>
-    <string name="hud_tag_thinking">AETHER // THINKING</string>
-    <string name="hud_tag_speaking">AETHER // SPEAKING</string>
-    <string name="hud_left_edge">CYBER.CORE // v3.5</string>
+    <string name="app_name">Ultron</string>
+    <string name="hud_tag_online">ULTRON // ONLINE</string>
+    <string name="hud_tag_listening">ULTRON // LISTENING</string>
+    <string name="hud_tag_thinking">ULTRON // THINKING</string>
+    <string name="hud_tag_speaking">ULTRON // SPEAKING</string>
+    <string name="hud_left_edge">ULTRON.CORE // v3.5</string>
 
     <string name="status_online">SYSTEM ONLINE</string>
     <string name="status_listening">LISTENING...</string>
@@ -18,8 +18,9 @@
     <string name="mode_vision">VISION MODE</string>
     <string name="mode_pilot">PILOT MODE</string>
 
+    <string name="ultron_face_desc">Ultron cybernetic AI core</string>
     <string name="sheet_title">NEURAL TRANSCRIPT</string>
-    <string name="sheet_empty_hint">Chat sheet ready.\nType below or use Mic to talk with Aether.</string>
+    <string name="sheet_empty_hint">Chat sheet ready.\nType below or use Mic to talk with Ultron.</string>
     <string name="input_hint">Type a command or paste text...</string>
     <string name="thinking_text">Soch raha hoon...</string>
     <string name="mic_desc">Voice input</string>
@@ -28,11 +29,11 @@
     <string name="close_sheet_desc">Close chat sheet</string>
     <string name="settings_desc">API Settings</string>
     <string name="send_desc">Send message</string>
-    <string name="bot_badge">AETHER</string>
+    <string name="bot_badge">ULTRON</string>
     <string name="error_badge">SYSTEM ALERT</string>
     <string name="btn_open_settings">OPEN SETTINGS</string>
 
-    <string name="settings_title">AETHER CORE SETTINGS</string>
+    <string name="settings_title">ULTRON CORE SETTINGS</string>
     <string name="settings_subtitle">Keys SharedPreferences me permanently save hoti hain — restart ke baad dubara nahi poochhega.</string>
     <string name="settings_gemini_label">GEMINI API KEY</string>
     <string name="settings_gemini_hint">Paste your Gemini API key...</string>

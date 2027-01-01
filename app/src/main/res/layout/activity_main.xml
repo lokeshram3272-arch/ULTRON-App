@@ -6,7 +6,7 @@
     android:layout_height="match_parent"
     android:background="@color/aether_bg">
 
-    <!-- AMOLED Pitch-Black Crimson Cybernetic HUD Backdrop -->
+    <!-- Pure AMOLED Pitch-Black Red Cyber HUD Backdrop -->
     <com.aether.app.AetherHudBackdropView
         android:id="@+id/hudBackdrop"
         android:layout_width="0dp"
@@ -16,7 +16,7 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
 
-    <!-- Subtle Top-Edge HUD Telemetry + Settings Gear -->
+    <!-- Top-Edge Tiny HUD Stats (Clock, Battery %, ULTRON // ONLINE) + Settings Icon -->
     <androidx.constraintlayout.widget.ConstraintLayout
         android:id="@+id/topHudBar"
         android:layout_width="0dp"
@@ -57,7 +57,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
-                android:alpha="0.46"
+                android:alpha="0.48"
                 android:fontFamily="monospace"
                 android:letterSpacing="0.10"
                 android:text="00:00  •  BAT --%"
@@ -95,42 +95,78 @@
         </FrameLayout>
     </androidx.constraintlayout.widget.ConstraintLayout>
 
-    <!-- Center Talking Cybernetic Mask / Core + Live ECG Waveform + Mode Pills -->
-    <LinearLayout
+    <!-- Center Stage: High-Res Ultron Head + Aura + Radial Vignette + ECG Waveform + Mode Pills -->
+    <androidx.constraintlayout.widget.ConstraintLayout
         android:id="@+id/coreStage"
         android:layout_width="0dp"
-        android:layout_height="wrap_content"
-        android:gravity="center"
-        android:orientation="vertical"
-        android:paddingStart="20dp"
-        android:paddingEnd="20dp"
+        android:layout_height="0dp"
+        android:paddingStart="18dp"
+        android:paddingEnd="18dp"
         app:layout_constraintBottom_toTopOf="@id/bottomDock"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toBottomOf="@id/topHudBar"
-        app:layout_constraintVertical_bias="0.46">
+        app:layout_constraintTop_toBottomOf="@id/topHudBar">
 
-        <com.aether.app.AetherCyberFaceView
-            android:id="@+id/cyberFaceView"
-            android:layout_width="224dp"
-            android:layout_height="224dp"
-            android:clickable="true"
-            android:focusable="true" />
+        <FrameLayout
+            android:id="@+id/ultronPortraitFrame"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:layout_marginStart="16dp"
+            android:layout_marginEnd="16dp"
+            app:layout_constraintBottom_toTopOf="@id/waveformView"
+            app:layout_constraintDimensionRatio="3:4"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toTopOf="parent"
+            app:layout_constraintVertical_weight="1">
+
+            <!-- Crimson/Amber Pulsing Radial Aura Behind Head -->
+            <com.aether.app.UltronAuraGlowView
+                android:id="@+id/ultronAuraGlow"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent" />
+
+            <!-- Real High-Res Ultron Portrait with Breathing & Brightness Pulse -->
+            <ImageView
+                android:id="@+id/ivUltronFace"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:clickable="true"
+                android:contentDescription="@string/ultron_face_desc"
+                android:focusable="true"
+                android:scaleType="centerCrop"
+                android:src="@drawable/ultron" />
+
+            <!-- Soft Dark Radial & Edge Vignette Blending Seamlessly into Black -->
+            <com.aether.app.UltronVignetteView
+                android:id="@+id/ultronVignette"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent" />
+        </FrameLayout>
 
         <com.aether.app.AetherWaveformView
             android:id="@+id/waveformView"
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
+            android:layout_width="0dp"
+            android:layout_height="46dp"
             android:layout_marginStart="14dp"
             android:layout_marginTop="2dp"
-            android:layout_marginEnd="14dp" />
+            android:layout_marginEnd="14dp"
+            app:layout_constraintBottom_toTopOf="@id/statusRow"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toBottomOf="@id/ultronPortraitFrame" />
 
         <LinearLayout
+            android:id="@+id/statusRow"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
+            android:layout_marginTop="4dp"
             android:gravity="center_vertical"
-            android:orientation="horizontal">
+            android:orientation="horizontal"
+            app:layout_constraintBottom_toTopOf="@id/tvCoreCaption"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toBottomOf="@id/waveformView">
 
             <View
                 android:id="@+id/statusDot"
@@ -153,25 +189,33 @@
 
         <TextView
             android:id="@+id/tvCoreCaption"
-            android:layout_width="match_parent"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
+            android:layout_marginTop="4dp"
             android:alpha="0.72"
             android:ellipsize="end"
             android:gravity="center"
             android:maxLines="2"
             android:text="@string/core_hint_idle"
             android:textColor="@color/aether_text_secondary"
-            android:textSize="12.5sp" />
+            android:textSize="12.5sp"
+            app:layout_constraintBottom_toTopOf="@id/modePillsRow"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toBottomOf="@id/statusRow" />
 
-        <!-- Minimal Mode Toggle Pills: VISION MODE & PILOT MODE -->
         <LinearLayout
             android:id="@+id/modePillsRow"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
+            android:layout_marginTop="12dp"
+            android:layout_marginBottom="6dp"
             android:gravity="center"
-            android:orientation="horizontal">
+            android:orientation="horizontal"
+            app:layout_constraintBottom_toBottomOf="parent"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toBottomOf="@id/tvCoreCaption">
 
             <LinearLayout
                 android:id="@+id/pillVisionMode"
@@ -238,7 +282,7 @@
                     android:textStyle="bold" />
             </LinearLayout>
         </LinearLayout>
-    </LinearLayout>
+    </androidx.constraintlayout.widget.ConstraintLayout>
 
     <!-- Minimal Bottom Dock: Glowing Red Mic (Center) + Chat/Keyboard Toggle (Right) -->
     <androidx.constraintlayout.widget.ConstraintLayout
@@ -248,7 +292,7 @@
         android:paddingStart="18dp"
         android:paddingTop="4dp"
         android:paddingEnd="22dp"
-        android:paddingBottom="20dp"
+        android:paddingBottom="18dp"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent">
@@ -269,8 +313,8 @@
 
         <FrameLayout
             android:id="@+id/micDockWrap"
-            android:layout_width="92dp"
-            android:layout_height="92dp"
+            android:layout_width="90dp"
+            android:layout_height="90dp"
             app:layout_constraintBottom_toBottomOf="parent"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintStart_toStartOf="parent"
@@ -284,8 +328,8 @@
 
             <ImageButton
                 android:id="@+id/btnMic"
-                android:layout_width="68dp"
-                android:layout_height="68dp"
+                android:layout_width="66dp"
+                android:layout_height="66dp"
                 android:layout_gravity="center"
                 android:background="@drawable/bg_mic_red"
                 android:contentDescription="@string/mic_desc"

@@ -12,7 +12,7 @@ import android.view.View
 import android.view.animation.DecelerateInterpolator
 
 /**
- * Pure AMOLED #050507 cybernetic HUD backdrop with subtle crimson/amber aura and edge framing lines.
+ * Pure AMOLED pitch-black (#000000 / #050507) cybernetic HUD backdrop with subtle crimson edge framing.
  */
 class AetherHudBackdropView @JvmOverloads constructor(
     context: Context,
@@ -22,19 +22,11 @@ class AetherHudBackdropView @JvmOverloads constructor(
 
     private val idleAuraPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val intenseAuraPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val dotGridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(15, 255, 77, 77)
-    }
-    private val hudLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 1.1f
-    }
     private val hudBracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1.8f
+        strokeWidth = 1.6f
     }
 
-    private var gridStep = 56f
     private var intensity = 0f
     private var intensityAnimator: ValueAnimator? = null
 
@@ -43,7 +35,7 @@ class AetherHudBackdropView @JvmOverloads constructor(
         if (intensity == target) return
         intensityAnimator?.cancel()
         intensityAnimator = ValueAnimator.ofFloat(intensity, target).apply {
-            duration = 380L
+            duration = 360L
             interpolator = DecelerateInterpolator()
             addUpdateListener {
                 intensity = it.animatedValue as Float
@@ -62,16 +54,15 @@ class AetherHudBackdropView @JvmOverloads constructor(
         super.onSizeChanged(w, h, oldw, oldh)
         if (w <= 0 || h <= 0) return
 
-        gridStep = resources.displayMetrics.density * 28f
         val cx = w * 0.5f
-        val cy = h * 0.40f
-        val radius = maxOf(w, h) * 0.52f
+        val cy = h * 0.36f
+        val radius = maxOf(w, h) * 0.48f
 
         idleAuraPaint.shader = RadialGradient(
             cx, cy, radius,
             intArrayOf(
-                Color.argb(46, 255, 30, 45),
-                Color.argb(20, 153, 27, 27),
+                Color.argb(38, 255, 30, 45),
+                Color.argb(14, 153, 27, 27),
                 Color.TRANSPARENT
             ),
             floatArrayOf(0f, 0.45f, 1f),
@@ -82,7 +73,7 @@ class AetherHudBackdropView @JvmOverloads constructor(
             cx, cy, radius,
             intArrayOf(
                 Color.argb(72, 255, 30, 45),
-                Color.argb(38, 255, 145, 0),
+                Color.argb(32, 255, 145, 0),
                 Color.TRANSPARENT
             ),
             floatArrayOf(0f, 0.46f, 1f),
@@ -96,8 +87,7 @@ class AetherHudBackdropView @JvmOverloads constructor(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        // Pure AMOLED pitch-black base (#050507)
-        canvas.drawColor(Color.rgb(5, 5, 7))
+        canvas.drawColor(Color.rgb(0, 0, 0))
 
         if (intensity < 1f) {
             idleAuraPaint.alpha = ((1f - intensity) * 255).toInt()
@@ -108,31 +98,12 @@ class AetherHudBackdropView @JvmOverloads constructor(
             canvas.drawRect(0f, 0f, w, h, intenseAuraPaint)
         }
 
-        // Subtle crimson cyber micro-grid
-        var y = gridStep * 0.5f
-        while (y < h) {
-            var x = gridStep * 0.5f
-            while (x < w) {
-                canvas.drawCircle(x, y, 1.1f, dotGridPaint)
-                x += gridStep
-            }
-            y += gridStep
-        }
-
-        // Subtle HUD crosshairs & outer scanner arc
-        val cx = w * 0.5f
-        val cy = h * 0.40f
-        hudLinePaint.color = Color.argb((22 + intensity * 20).toInt(), 255, 45, 60)
-        canvas.drawLine(0f, cy, w, cy, hudLinePaint)
-        canvas.drawLine(cx, h * 0.12f, cx, h * 0.72f, hudLinePaint)
-        canvas.drawCircle(cx, cy, minOf(w, h) * 0.39f, hudLinePaint)
-
-        // Subtle screen-edge corner HUD brackets
+        // Minimal screen-edge corner HUD brackets
         val pad = resources.displayMetrics.density * 16f
-        val len = resources.displayMetrics.density * 16f
-        val topY = pad * 4.0f
-        val botY = h - pad * 5.2f
-        hudBracketPaint.color = Color.argb((48 + intensity * 38).toInt(), 255, 77, 77)
+        val len = resources.displayMetrics.density * 14f
+        val topY = pad * 3.8f
+        val botY = h - pad * 5.0f
+        hudBracketPaint.color = Color.argb((42 + intensity * 38).toInt(), 255, 77, 77)
 
         canvas.drawLine(pad, topY, pad + len, topY, hudBracketPaint)
         canvas.drawLine(pad, topY, pad, topY + len, hudBracketPaint)

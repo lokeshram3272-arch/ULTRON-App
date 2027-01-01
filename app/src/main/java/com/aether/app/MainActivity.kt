@@ -8,6 +8,8 @@ import android.app.Dialog
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.os.BatteryManager
 import android.os.Bundle
 import android.os.Handler
@@ -19,11 +21,13 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -39,6 +43,8 @@ import okhttp3.Call
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.sin
 
 // Pre-fill these placeholders once before building to auto-save permanently into SharedPreferences.
 private const val DEFAULT_GEMINI_API_KEY = "PASTE_GEMINI_API_KEY_HERE"
@@ -46,17 +52,26 @@ private const val DEFAULT_ELEVENLABS_API_KEY = "PASTE_ELEVENLABS_API_KEY_HERE"
 private const val DEFAULT_VOICE_ID = "PASTE_ELEVENLABS_VOICE_ID_HERE"
 
 /**
- * Red Cybernetic AI HUD for Aether featuring a glowing talking cybernetic mask,
- * live crimson ECG waveform, Vision/Pilot mode pills, voice recognition, ElevenLabs/Android TTS,
- * permanent SharedPreferences API storage, and an on-demand slide-up chat sheet.
+ * Red Cybernetic HUD for Ultron featuring the high-res animated ultron.png portrait,
+ * soft dark radial vignette, crimson aura glow, live ECG waveform, Vision/Pilot mode pills,
+ * voice recognition, ElevenLabs/Android TTS, permanent SharedPreferences API storage,
+ * and an on-demand slide-up chat sheet.
  */
 class MainActivity : AppCompatActivity() {
+
+    private enum class HudState {
+        ONLINE,
+        LISTENING,
+        THINKING,
+        SPEAKING
+    }
 
     private lateinit var rootLayout: View
     private lateinit var hudBackdrop: AetherHudBackdropView
     private lateinit var tvHudTag: TextView
     private lateinit var tvHudTelemetry: TextView
-    private lateinit var cyberFaceView: AetherCyberFaceView
+    private lateinit var ultronAuraGlow: UltronAuraGlowView
+    private lateinit var ivUltronFace: ImageView
     private lateinit var waveformView: AetherWaveformView
     private lateinit var statusDot: View
     private lateinit var tvStatus: TextView
@@ -100,9 +115,14 @@ class MainActivity : AppCompatActivity() {
     private var isChatSheetOpen = false
     private var isVisionMode = false
     private var isPilotMode = false
+    private var currentHudState = HudState.ONLINE
     private var requestGeneration = 0L
 
+    private var faceBreathingAnimator: ValueAnimator? = null
     private var micPulseAnimator: ObjectAnimator? = null
+    private val faceColorMatrix = ColorMatrix()
+    private var liveVoiceBoost = 0f
+
     private val telemetryHandler = Handler(Looper.getMainLooper())
     private val clockFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
     private val telemetryRunnable = object : Runnable {
@@ -148,17 +168,19 @@ class MainActivity : AppCompatActivity() {
         setupBackNavigation()
         updateModePillsUi()
         refreshSettingsAlertDot()
-        applyCyberUiState(AetherCyberFaceView.CyberState.ONLINE)
+        applyCyberUiState(HudState.ONLINE)
     }
 
     override fun onResume() {
         super.onResume()
         telemetryHandler.removeCallbacks(telemetryRunnable)
         telemetryHandler.post(telemetryRunnable)
+        startFaceAnimationForState(currentHudState)
     }
 
     override fun onPause() {
         telemetryHandler.removeCallbacks(telemetryRunnable)
+        faceBreathingAnimator?.pause()
         super.onPause()
     }
 
@@ -167,7 +189,8 @@ class MainActivity : AppCompatActivity() {
         hudBackdrop = findViewById(R.id.hudBackdrop)
         tvHudTag = findViewById(R.id.tvHudTag)
         tvHudTelemetry = findViewById(R.id.tvHudTelemetry)
-        cyberFaceView = findViewById(R.id.cyberFaceView)
+        ultronAuraGlow = findViewById(R.id.ultronAuraGlow)
+        ivUltronFace = findViewById(R.id.ivUltronFace)
         waveformView = findViewById(R.id.waveformView)
         statusDot = findViewById(R.id.statusDot)
         tvStatus = findViewById(R.id.tvStatus)
@@ -232,19 +255,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupListeners() {
-        cyberFaceView.setOnClickListener {
-            cyberFaceView.triggerTapPulse()
+        ivUltronFace.setOnClickListener {
             if (isListening) {
                 stopVoiceListening()
             } else if (!isRequestInFlight) {
                 ttsManager.stop()
-                applyCyberUiState(AetherCyberFaceView.CyberState.ONLINE)
+                applyCyberUiState(HudState.ONLINE)
             }
         }
 
         pillVisionMode.setOnClickListener {
             isVisionMode = !isVisionMode
-            cyberFaceView.triggerTapPulse()
             updateModePillsUi()
             tvCoreCaption.text = if (isVisionMode) {
                 "VISION MODE: Active"
@@ -255,7 +276,6 @@ class MainActivity : AppCompatActivity() {
 
         pillPilotMode.setOnClickListener {
             isPilotMode = !isPilotMode
-            cyberFaceView.triggerTapPulse()
             updateModePillsUi()
             tvCoreCaption.text = if (isPilotMode) {
                 "PILOT MODE: Co-Pilot Ready"
@@ -292,6 +312,45 @@ class MainActivity : AppCompatActivity() {
             } else {
                 false
             }
+        }
+    }
+
+    private fun startFaceAnimationForState(state: HudState) {
+        faceBreathingAnimator?.cancel()
+        val isActive = state != HudState.ONLINE
+        val cycleDuration = when (state) {
+            HudState.ONLINE -> 2800L
+            HudState.LISTENING -> 1050L
+            HudState.THINKING -> 820L
+            HudState.SPEAKING -> 920L
+        }
+
+        faceBreathingAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = cycleDuration
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.RESTART
+            interpolator = AccelerateDecelerateInterpolator()
+            addUpdateListener { anim ->
+                val wave = (sin(anim.animatedFraction * 2.0 * PI) + 1.0).toFloat() * 0.5f
+                val maxScaleExtra = if (isActive) 0.042f + liveVoiceBoost * 0.02f else 0.030f
+                val scale = 1.0f + wave * maxScaleExtra
+                ivUltronFace.scaleX = scale
+                ivUltronFace.scaleY = scale
+
+                if (isActive) {
+                    val brightBoost = 0.06f + wave * 0.14f + liveVoiceBoost * 0.10f
+                    faceColorMatrix.setScale(
+                        1f + brightBoost,
+                        1f + brightBoost * 0.25f,
+                        1f + brightBoost * 0.18f,
+                        1f
+                    )
+                    ivUltronFace.colorFilter = ColorMatrixColorFilter(faceColorMatrix)
+                } else {
+                    ivUltronFace.clearColorFilter()
+                }
+            }
+            start()
         }
     }
 
@@ -458,7 +517,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (isRequestInFlight) {
-            Toast.makeText(this, "Aether soch raha hai...", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Ultron soch raha hai...", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -492,27 +551,27 @@ class MainActivity : AppCompatActivity() {
         }
 
         isListening = true
-        cyberFaceView.triggerTapPulse()
-        applyCyberUiState(AetherCyberFaceView.CyberState.LISTENING)
+        applyCyberUiState(HudState.LISTENING)
         tvCoreCaption.text = getString(R.string.core_hint_listening)
 
         try {
             recognizer.startListening(intent)
         } catch (e: Exception) {
             isListening = false
-            applyCyberUiState(AetherCyberFaceView.CyberState.ONLINE)
+            applyCyberUiState(HudState.ONLINE)
             tvCoreCaption.text = "Mic start nahi ho saka: ${e.localizedMessage ?: "Error"}"
         }
     }
 
     private fun stopVoiceListening() {
         isListening = false
+        liveVoiceBoost = 0f
         try {
             speechRecognizer?.stopListening()
         } catch (_: Exception) {
         }
         if (!isRequestInFlight) {
-            applyCyberUiState(AetherCyberFaceView.CyberState.ONLINE)
+            applyCyberUiState(HudState.ONLINE)
             tvCoreCaption.text = getString(R.string.core_hint_idle)
         }
     }
@@ -523,7 +582,7 @@ class MainActivity : AppCompatActivity() {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
                     if (isListening) {
-                        applyCyberUiState(AetherCyberFaceView.CyberState.LISTENING)
+                        applyCyberUiState(HudState.LISTENING)
                     }
                 }
 
@@ -532,7 +591,8 @@ class MainActivity : AppCompatActivity() {
                 override fun onRmsChanged(rmsdB: Float) {
                     if (isListening) {
                         val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
-                        cyberFaceView.setVoiceAmplitude(normalized)
+                        liveVoiceBoost = normalized
+                        ultronAuraGlow.setVoiceAmplitude(normalized)
                         waveformView.setAudioAmplitude(normalized)
                     }
                 }
@@ -540,16 +600,18 @@ class MainActivity : AppCompatActivity() {
                 override fun onBufferReceived(buffer: ByteArray?) = Unit
 
                 override fun onEndOfSpeech() {
-                    cyberFaceView.setVoiceAmplitude(0f)
+                    liveVoiceBoost = 0f
+                    ultronAuraGlow.setVoiceAmplitude(0f)
                     waveformView.setAudioAmplitude(0f)
                 }
 
                 override fun onError(error: Int) {
                     isListening = false
-                    cyberFaceView.setVoiceAmplitude(0f)
+                    liveVoiceBoost = 0f
+                    ultronAuraGlow.setVoiceAmplitude(0f)
                     waveformView.setAudioAmplitude(0f)
                     if (!isRequestInFlight) {
-                        applyCyberUiState(AetherCyberFaceView.CyberState.ONLINE)
+                        applyCyberUiState(HudState.ONLINE)
                         tvCoreCaption.text = when (error) {
                             SpeechRecognizer.ERROR_NO_MATCH,
                             SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
@@ -566,12 +628,13 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onResults(results: Bundle?) {
                     isListening = false
-                    cyberFaceView.setVoiceAmplitude(0f)
+                    liveVoiceBoost = 0f
+                    ultronAuraGlow.setVoiceAmplitude(0f)
                     waveformView.setAudioAmplitude(0f)
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val spoken = matches?.firstOrNull()?.trim().orEmpty()
                     if (spoken.isBlank()) {
-                        applyCyberUiState(AetherCyberFaceView.CyberState.ONLINE)
+                        applyCyberUiState(HudState.ONLINE)
                         tvCoreCaption.text = getString(R.string.core_hint_idle)
                         return
                     }
@@ -599,14 +662,14 @@ class MainActivity : AppCompatActivity() {
 
         if (isOpenChatVoiceCommand(normalized)) {
             openChatSheet(focusInput = false)
-            applyCyberUiState(AetherCyberFaceView.CyberState.ONLINE)
+            applyCyberUiState(HudState.ONLINE)
             tvCoreCaption.text = "Chat box open kar diya."
             return
         }
 
         if (isCloseChatVoiceCommand(normalized)) {
             closeChatSheet()
-            applyCyberUiState(AetherCyberFaceView.CyberState.ONLINE)
+            applyCyberUiState(HudState.ONLINE)
             tvCoreCaption.text = "Chat box band kar diya."
             return
         }
@@ -764,12 +827,12 @@ class MainActivity : AppCompatActivity() {
             voiceId = voiceId,
             onStart = {
                 if (!isFinishing && !isDestroyed && !isListening && !isRequestInFlight) {
-                    applyCyberUiState(AetherCyberFaceView.CyberState.SPEAKING)
+                    applyCyberUiState(HudState.SPEAKING)
                 }
             },
             onFinished = {
                 if (!isFinishing && !isDestroyed && !isListening && !isRequestInFlight) {
-                    applyCyberUiState(AetherCyberFaceView.CyberState.ONLINE)
+                    applyCyberUiState(HudState.ONLINE)
                 }
             }
         )
@@ -829,7 +892,6 @@ class MainActivity : AppCompatActivity() {
 
             AetherPrefs.saveAll(this, gemini, eleven, voice)
             refreshSettingsAlertDot()
-            cyberFaceView.triggerTapPulse()
             tvCoreCaption.text = getString(R.string.core_hint_idle)
             Toast.makeText(this, "Settings permanently saved!", Toast.LENGTH_SHORT).show()
             dialog.dismiss()
@@ -853,19 +915,21 @@ class MainActivity : AppCompatActivity() {
         btnSend.isEnabled = !thinking
         btnSend.alpha = if (thinking) 0.45f else 1f
         if (thinking) {
-            applyCyberUiState(AetherCyberFaceView.CyberState.THINKING)
+            applyCyberUiState(HudState.THINKING)
         } else if (!isListening) {
-            applyCyberUiState(AetherCyberFaceView.CyberState.ONLINE)
+            applyCyberUiState(HudState.ONLINE)
         }
     }
 
-    private fun applyCyberUiState(state: AetherCyberFaceView.CyberState) {
-        cyberFaceView.setState(state)
-        val isActive = state != AetherCyberFaceView.CyberState.ONLINE
-        val isSpeaking = state == AetherCyberFaceView.CyberState.SPEAKING
+    private fun applyCyberUiState(state: HudState) {
+        currentHudState = state
+        val isActive = state != HudState.ONLINE
+        val isSpeaking = state == HudState.SPEAKING
 
+        ultronAuraGlow.setActive(isActive)
         hudBackdrop.setActiveIntensity(isActive)
         waveformView.setMode(active = isActive, speaking = isSpeaking)
+        startFaceAnimationForState(state)
 
         statusDot.setBackgroundResource(
             if (isActive) R.drawable.bg_amber_dot else R.drawable.bg_status_dot
@@ -878,18 +942,18 @@ class MainActivity : AppCompatActivity() {
         )
         tvStatus.setText(
             when (state) {
-                AetherCyberFaceView.CyberState.ONLINE -> R.string.status_online
-                AetherCyberFaceView.CyberState.LISTENING -> R.string.status_listening
-                AetherCyberFaceView.CyberState.THINKING -> R.string.status_thinking
-                AetherCyberFaceView.CyberState.SPEAKING -> R.string.status_speaking
+                HudState.ONLINE -> R.string.status_online
+                HudState.LISTENING -> R.string.status_listening
+                HudState.THINKING -> R.string.status_thinking
+                HudState.SPEAKING -> R.string.status_speaking
             }
         )
         tvHudTag.setText(
             when (state) {
-                AetherCyberFaceView.CyberState.ONLINE -> R.string.hud_tag_online
-                AetherCyberFaceView.CyberState.LISTENING -> R.string.hud_tag_listening
-                AetherCyberFaceView.CyberState.THINKING -> R.string.hud_tag_thinking
-                AetherCyberFaceView.CyberState.SPEAKING -> R.string.hud_tag_speaking
+                HudState.ONLINE -> R.string.hud_tag_online
+                HudState.LISTENING -> R.string.hud_tag_listening
+                HudState.THINKING -> R.string.hud_tag_thinking
+                HudState.SPEAKING -> R.string.hud_tag_speaking
             }
         )
 
@@ -941,6 +1005,7 @@ class MainActivity : AppCompatActivity() {
         telemetryHandler.removeCallbacks(telemetryRunnable)
         activeCall?.cancel()
         activeCall = null
+        faceBreathingAnimator?.cancel()
         micPulseAnimator?.cancel()
         try {
             speechRecognizer?.destroy()

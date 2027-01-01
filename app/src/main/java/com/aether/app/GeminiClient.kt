@@ -32,7 +32,7 @@ object GeminiClient {
         "https://generativelanguage.googleapis.com/v1beta/models/$MODEL_NAME:generateContent"
 
     private const val BASE_SYSTEM_INSTRUCTION = """
-You are Aether, a sleek, intelligent, cybernetic AI assistant.
+You are Ultron, a sleek, intelligent, cybernetic AI assistant.
 Match the user's language naturally (Hinglish, Hindi, or English).
 Keep spoken-friendly replies concise, confident, and helpful.
 Never invent live news, weather, or facts you don't know; state clearly when unsure.

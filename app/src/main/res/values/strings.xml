@@ -2,45 +2,38 @@
 <resources>
     <string name="app_name">Aether</string>
     <string name="aether_title">AETHER</string>
-    <string name="chip_core">AETHER CORE</string>
-    <string name="status_online">NEURAL LINK • ONLINE</string>
-    <string name="status_thinking">NEURAL LINK • THINKING...</string>
-    <string name="hud_subtitle">NEXT-GEN NEURAL ASSISTANT // READY FOR INPUT</string>
-    <string name="hud_modules_label">QUICK NEURAL MODULES</string>
-    <string name="banner_missing_key">Gemini API key set nahi hai — configure karne ke liye tap karo</string>
+    <string name="chip_core">HOLOGRAPHIC CORE</string>
+    <string name="status_online">SYSTEM ONLINE</string>
+    <string name="status_listening">LISTENING...</string>
+    <string name="status_thinking">THINKING...</string>
+    <string name="status_speaking">SPEAKING...</string>
+    <string name="core_hint_idle">Tap Mic to speak or open Chat</string>
+    <string name="core_hint_listening">Speak now — say \"chat kholo\" anytime</string>
 
-    <string name="card_ask_title">Ask Anything</string>
-    <string name="card_ask_sub">Deep answers &amp; insights</string>
-    <string name="card_ask_prompt">Hey Aether! Mujhe koi mind-blowing insight ya aaj ke liye ek smart idea batao.</string>
-
-    <string name="card_code_title">Code Helper</string>
-    <string name="card_code_sub">Debug, build &amp; refactor</string>
-    <string name="card_code_prompt">Code Helper mode activate karo — batao tum debugging, architecture aur coding me kaise help karoge?</string>
-
-    <string name="card_planner_title">Daily Planner</string>
-    <string name="card_planner_sub">Focus blocks &amp; goals</string>
-    <string name="card_planner_prompt">Mere aaj ke din ke liye ek clean, high-focus Daily Planner structure banao.</string>
-
-    <string name="card_store_title">Store Manager</string>
-    <string name="card_store_sub">Inventory, sales &amp; ops</string>
-    <string name="card_store_prompt">Store Manager assistant mode start karo — stock tracking, daily sales summary aur supplier alerts kaise organize karein?</string>
-
-    <string name="input_hint">Aether se kuch bhi poochho...</string>
+    <string name="sheet_title">NEURAL TRANSCRIPT</string>
+    <string name="sheet_empty_hint">Chat box ready.\nType below or use Mic to talk with Aether.</string>
+    <string name="input_hint">Type a command or paste text...</string>
     <string name="thinking_text">Soch raha hoon...</string>
-    <string name="clear_chat_desc">New chat</string>
-    <string name="settings_desc">API Key Settings</string>
+    <string name="mic_desc">Voice input</string>
+    <string name="chat_toggle_desc">Open chat sheet</string>
+    <string name="clear_chat_desc">Clear transcript</string>
+    <string name="close_sheet_desc">Close chat sheet</string>
+    <string name="settings_desc">API Settings</string>
     <string name="send_desc">Send message</string>
     <string name="bot_badge">AETHER</string>
     <string name="error_badge">SYSTEM ALERT</string>
     <string name="btn_open_settings">OPEN SETTINGS</string>
 
     <string name="settings_title">AETHER CORE SETTINGS</string>
-    <string name="settings_subtitle">Gemini API key locally device par SharedPreferences me safely save hoti hai.</string>
-    <string name="settings_key_label">GEMINI API KEY</string>
-    <string name="settings_key_hint">Paste your Gemini API key here...</string>
-    <string name="settings_save">SAVE KEY</string>
+    <string name="settings_subtitle">Keys SharedPreferences me permanently save hoti hain — restart ke baad dubara nahi poochhega.</string>
+    <string name="settings_gemini_label">GEMINI API KEY</string>
+    <string name="settings_gemini_hint">Paste your Gemini API key...</string>
+    <string name="settings_eleven_label">ELEVENLABS API KEY (OPTIONAL)</string>
+    <string name="settings_eleven_hint">Paste ElevenLabs API key (blank = Android TTS)</string>
+    <string name="settings_voice_label">ELEVENLABS VOICE ID (OPTIONAL)</string>
+    <string name="settings_voice_hint">e.g. JBFqnCBsd6RMkjVDRZzb</string>
+    <string name="settings_save">SAVE</string>
     <string name="settings_clear">CLEAR</string>
     <string name="settings_cancel">CANCEL</string>
-    <string name="settings_status_saved">Active key saved: %1$s</string>
-    <string name="settings_status_empty">No API key saved yet</string>
+    <string name="settings_status_line">Gemini: %1$s  •  ElevenLabs: %2$s</string>
 </resources>

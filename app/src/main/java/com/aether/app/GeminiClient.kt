@@ -23,7 +23,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Lightweight asynchronous Gemini REST client powered by OkHttp.
- * Reads user-configured API keys via SharedPreferences (passed in) and dispatches callbacks on main thread.
+ * Reads user-configured API keys via SharedPreferences and dispatches callbacks on main thread.
  */
 object GeminiClient {
 
@@ -31,10 +31,10 @@ object GeminiClient {
     private const val BASE_URL =
         "https://generativelanguage.googleapis.com/v1beta/models/$MODEL_NAME:generateContent"
 
-    private const val SYSTEM_INSTRUCTION = """
-You are Aether, a sleek, intelligent, friendly futuristic AI assistant.
+    private const val BASE_SYSTEM_INSTRUCTION = """
+You are Aether, a sleek, intelligent, cybernetic AI assistant.
 Match the user's language naturally (Hinglish, Hindi, or English).
-Be clear, concise, and genuinely helpful.
+Keep spoken-friendly replies concise, confident, and helpful.
 Never invent live news, weather, or facts you don't know; state clearly when unsure.
 """
 
@@ -56,6 +56,8 @@ Never invent live news, weather, or facts you don't know; state clearly when uns
         apiKey: String,
         history: List<ConversationTurn>,
         userMessage: String,
+        visionModeActive: Boolean = false,
+        pilotModeActive: Boolean = false,
         onCallCreated: (Call) -> Unit = {},
         onSuccess: (String) -> Unit,
         onError: (message: String, isMissingKey: Boolean) -> Unit
@@ -64,7 +66,7 @@ Never invent live news, weather, or facts you don't know; state clearly when uns
         if (trimmedKey.isBlank()) {
             postToMain {
                 onError(
-                    "Gemini API key abhi set nahi hai.\nUpar Settings icon par tap karke apni API key save karo.",
+                    "Gemini API key abhi set nahi hai.\nTop-right Settings icon par tap karke apni API key save karo.",
                     true
                 )
             }
@@ -88,7 +90,12 @@ Never invent live news, weather, or facts you don't know; state clearly when uns
 
         workerExecutor.execute {
             try {
-                val requestJson = buildRequestPayload(historySnapshot, prompt)
+                val requestJson = buildRequestPayload(
+                    history = historySnapshot,
+                    currentUserMessage = prompt,
+                    visionModeActive = visionModeActive,
+                    pilotModeActive = pilotModeActive
+                )
                 val endpointUrl = "$BASE_URL?key=${Uri.encode(trimmedKey)}"
                 val request = Request.Builder()
                     .url(endpointUrl)
@@ -145,8 +152,20 @@ Never invent live news, weather, or facts you don't know; state clearly when uns
 
     private fun buildRequestPayload(
         history: List<ConversationTurn>,
-        currentUserMessage: String
+        currentUserMessage: String,
+        visionModeActive: Boolean,
+        pilotModeActive: Boolean
     ): JSONObject {
+        val systemText = buildString {
+            append(BASE_SYSTEM_INSTRUCTION.trim())
+            if (visionModeActive) {
+                append("\nVISION MODE is active: prioritize structured visual observations, UI/scene guidance, and camera-ready clarity.")
+            }
+            if (pilotModeActive) {
+                append("\nPILOT MODE is active: behave like a sharp tactical voice co-pilot with direct, step-by-step execution clarity.")
+            }
+        }
+
         val contentsArray = JSONArray()
         for (turn in history) {
             contentsArray.put(JSONObject().apply {
@@ -166,7 +185,7 @@ Never invent live news, weather, or facts you don't know; state clearly when uns
         return JSONObject().apply {
             put("system_instruction", JSONObject().apply {
                 put("parts", JSONArray().apply {
-                    put(JSONObject().apply { put("text", SYSTEM_INSTRUCTION.trim()) })
+                    put(JSONObject().apply { put("text", systemText) })
                 })
             })
             put("contents", contentsArray)

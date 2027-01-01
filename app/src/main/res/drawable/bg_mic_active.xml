@@ -5,13 +5,13 @@
         <shape android:shape="oval">
             <gradient
                 android:angle="135"
-                android:startColor="#FDE047"
-                android:centerColor="#FF8C00"
-                android:endColor="#EA580C"
+                android:startColor="#FF9100"
+                android:centerColor="#FF1E2D"
+                android:endColor="#DC2626"
                 android:type="linear" />
             <stroke
-                android:width="1.5dp"
-                android:color="#CCFDE68A" />
+                android:width="1.6dp"
+                android:color="#CCFFB74D" />
         </shape>
     </item>
 </ripple>

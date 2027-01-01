@@ -12,7 +12,7 @@ import kotlin.math.PI
 import kotlin.math.sin
 
 /**
- * Glowing three-dot wave indicator displayed inside the "Soch raha hoon..." thinking bubble.
+ * Glowing three-dot crimson/amber wave indicator displayed inside the "Soch raha hoon..." bubble.
  */
 class ThinkingDotsView @JvmOverloads constructor(
     context: Context,
@@ -21,9 +21,9 @@ class ThinkingDotsView @JvmOverloads constructor(
 ) : View(context, attrs, defStyleAttr) {
 
     private val dotColors = intArrayOf(
-        Color.rgb(0, 229, 255),
-        Color.rgb(59, 130, 246),
-        Color.rgb(167, 139, 250)
+        Color.rgb(255, 30, 45),
+        Color.rgb(255, 77, 77),
+        Color.rgb(255, 145, 0)
     )
 
     private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG)

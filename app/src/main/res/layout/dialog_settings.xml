@@ -26,9 +26,10 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="8dp"
+                android:fontFamily="monospace"
                 android:letterSpacing="0.14"
                 android:text="@string/settings_title"
-                android:textColor="@color/aether_cyan"
+                android:textColor="@color/aether_scarlet"
                 android:textSize="13sp"
                 android:textStyle="bold" />
         </LinearLayout>
@@ -47,7 +48,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:textColor="#A5F3FC"
+            android:textColor="#FDBA74"
             android:textSize="11.5sp" />
 
         <TextView

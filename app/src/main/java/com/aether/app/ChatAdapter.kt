@@ -125,7 +125,7 @@ class ChatAdapter(
             tvSenderBadge.setTextColor(
                 ContextCompat.getColor(
                     ctx,
-                    if (isError) R.color.aether_error_text else R.color.aether_cyan
+                    if (isError) R.color.aether_error_text else R.color.aether_scarlet
                 )
             )
             tvMessage.setTextColor(

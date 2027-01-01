@@ -1,17 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Aether</string>
-    <string name="aether_title">AETHER</string>
-    <string name="chip_core">HOLOGRAPHIC CORE</string>
+    <string name="hud_tag_online">AETHER // ONLINE</string>
+    <string name="hud_tag_listening">AETHER // LISTENING</string>
+    <string name="hud_tag_thinking">AETHER // THINKING</string>
+    <string name="hud_tag_speaking">AETHER // SPEAKING</string>
+    <string name="hud_left_edge">CYBER.CORE // v3.5</string>
+
     <string name="status_online">SYSTEM ONLINE</string>
     <string name="status_listening">LISTENING...</string>
     <string name="status_thinking">THINKING...</string>
     <string name="status_speaking">SPEAKING...</string>
+
     <string name="core_hint_idle">Tap Mic to speak or open Chat</string>
     <string name="core_hint_listening">Speak now — say \"chat kholo\" anytime</string>
 
+    <string name="mode_vision">VISION MODE</string>
+    <string name="mode_pilot">PILOT MODE</string>
+
     <string name="sheet_title">NEURAL TRANSCRIPT</string>
-    <string name="sheet_empty_hint">Chat box ready.\nType below or use Mic to talk with Aether.</string>
+    <string name="sheet_empty_hint">Chat sheet ready.\nType below or use Mic to talk with Aether.</string>
     <string name="input_hint">Type a command or paste text...</string>
     <string name="thinking_text">Soch raha hoon...</string>
     <string name="mic_desc">Voice input</string>

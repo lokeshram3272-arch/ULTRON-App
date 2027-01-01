@@ -34,7 +34,7 @@
             android:layout_height="wrap_content"
             android:layout_marginStart="10dp"
             android:text="@string/thinking_text"
-            android:textColor="#A5F3FC"
+            android:textColor="#FCA5A5"
             android:textSize="14sp" />
     </LinearLayout>
 

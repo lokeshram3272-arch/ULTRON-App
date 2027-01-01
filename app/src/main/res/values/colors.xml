@@ -1,19 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="aether_bg">#03060E</color>
-    <color name="aether_sheet_bg">#F2070D1C</color>
-    <color name="aether_bot_bubble">#131C31</color>
-    <color name="aether_bot_border">#25385E</color>
-    <color name="aether_error_bubble">#22121E</color>
-    <color name="aether_error_border">#88EF4444</color>
-    <color name="aether_cyan">#00E5FF</color>
-    <color name="aether_blue">#2563EB</color>
-    <color name="aether_indigo">#4F46E5</color>
-    <color name="aether_orange">#FF7A00</color>
-    <color name="aether_gold">#FFC436</color>
-    <color name="aether_text_primary">#EFF6FF</color>
-    <color name="aether_text_secondary">#94A3B8</color>
-    <color name="aether_text_muted">#64748B</color>
+    <color name="aether_bg">#050507</color>
+    <color name="aether_sheet_bg">#F209070A</color>
+    <color name="aether_bot_bubble">#110C0F</color>
+    <color name="aether_bot_border">#38161E</color>
+    <color name="aether_error_bubble">#240A0F</color>
+    <color name="aether_error_border">#99FF4D4D</color>
+    <color name="aether_crimson">#FF1E2D</color>
+    <color name="aether_scarlet">#FF4D4D</color>
+    <color name="aether_amber">#FF9100</color>
+    <color name="aether_text_primary">#F8FAFC</color>
+    <color name="aether_text_secondary">#9CA3AF</color>
+    <color name="aether_text_muted">#6B7280</color>
     <color name="aether_error_text">#FCA5A5</color>
     <color name="white">#FFFFFF</color>
 </resources>

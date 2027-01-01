@@ -3,8 +3,8 @@
     android:shape="oval">
     <gradient
         android:gradientRadius="46dp"
-        android:startColor="#AAFFC436"
-        android:centerColor="#55FF6B00"
+        android:startColor="#99FF1E2D"
+        android:centerColor="#44B91C1C"
         android:endColor="#00000000"
         android:type="radial" />
 </shape>

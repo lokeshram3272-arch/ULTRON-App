@@ -86,6 +86,11 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var micGlowRing: View
     private lateinit var btnMic: ImageButton
+    private lateinit var sessionControls: View
+    private lateinit var btnMute: ImageButton
+    private lateinit var btnEndSession: ImageButton
+    private lateinit var btnMinimize: ImageButton
+    private lateinit var tvMuteLabel: TextView
     private lateinit var btnChatToggle: ImageButton
     private lateinit var btnSettings: ImageButton
     private lateinit var settingsAlertDot: View
@@ -113,6 +118,8 @@ class MainActivity : AppCompatActivity() {
     private var currentHudState = HudState.ONLINE
     private var serviceReceiverRegistered = false
     private var isActivityVisible = false
+    private var isSessionActive = false
+    private var isMuted = false
 
     private var faceBreathingAnimator: ValueAnimator? = null
     private var micPulseAnimator: ObjectAnimator? = null
@@ -140,9 +147,10 @@ class MainActivity : AppCompatActivity() {
     ) { granted ->
         if (granted) {
             ensureVoiceService()
-            sendToService(UltronVoiceService.ACTION_MIC_TAP)
+            sendToService(UltronVoiceService.ACTION_START_SESSION)
+            showSessionControls(true)
         } else {
-            tvCoreCaption.text = "Microphone permission chahiye continuous listening ke liye."
+            tvCoreCaption.text = "Microphone permission chahiye voice session ke liye."
         }
     }
 
@@ -175,7 +183,8 @@ class MainActivity : AppCompatActivity() {
         updateModePillsUi()
         refreshSettingsAlertDot()
         applyCyberUiState(HudState.ONLINE)
-        ensureVoiceService()
+        showSessionControls(false)
+        // Voice session starts only when user taps Mic (no auto mic prompt / no background loop).
     }
 
     override fun onStart() {
@@ -224,7 +233,7 @@ class MainActivity : AppCompatActivity() {
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED
         ) {
@@ -276,6 +285,11 @@ class MainActivity : AppCompatActivity() {
 
         micGlowRing = findViewById(R.id.micGlowRing)
         btnMic = findViewById(R.id.btnMic)
+        sessionControls = findViewById(R.id.sessionControls)
+        btnMute = findViewById(R.id.btnMute)
+        btnEndSession = findViewById(R.id.btnEndSession)
+        btnMinimize = findViewById(R.id.btnMinimize)
+        tvMuteLabel = findViewById(R.id.tvMuteLabel)
         btnChatToggle = findViewById(R.id.btnChatToggle)
         btnSettings = findViewById(R.id.btnSettings)
         settingsAlertDot = findViewById(R.id.settingsAlertDot)
@@ -356,6 +370,10 @@ class MainActivity : AppCompatActivity() {
         chatScrim.setOnClickListener { closeChatSheet() }
         btnSettings.setOnClickListener { showSettingsDialog() }
         btnClearChat.setOnClickListener { resetConversation() }
+
+        btnMute.setOnClickListener { onMuteClicked() }
+        btnEndSession.setOnClickListener { onEndSessionClicked() }
+        btnMinimize.setOnClickListener { minimizeSession() }
 
         etMessage.setOnFocusChangeListener { _, hasFocus ->
             inputContainer.setBackgroundResource(
@@ -583,10 +601,59 @@ class MainActivity : AppCompatActivity() {
             return
         }
         ensureVoiceService()
-        sendToService(UltronVoiceService.ACTION_MIC_TAP)
+        if (!isSessionActive) {
+            sendToService(UltronVoiceService.ACTION_START_SESSION)
+            showSessionControls(true)
+        } else if (isMuted) {
+            sendToService(UltronVoiceService.ACTION_UNMUTE)
+        } else {
+            // active session tap: interrupt / command window
+            sendToService(UltronVoiceService.ACTION_MIC_TAP)
+        }
+    }
+
+    private fun onMuteClicked() {
+        if (!isSessionActive) return
+        if (isMuted) sendToService(UltronVoiceService.ACTION_UNMUTE)
+        else sendToService(UltronVoiceService.ACTION_MUTE)
+    }
+
+    private fun onEndSessionClicked() {
+        sendToService(UltronVoiceService.ACTION_END_SESSION)
+        isSessionActive = false
+        isMuted = false
+        showSessionControls(false)
+        applyCyberUiState(HudState.ONLINE)
+        tvCoreCaption.text = getString(R.string.core_hint_idle)
+    }
+
+    private fun minimizeSession() {
+        // Keep UltronVoiceService alive (foreground microphone service) and return
+        // to the other app. No focus stealing; notification allows return/stop.
+        moveTaskToBack(true)
+    }
+
+    private fun showSessionControls(show: Boolean) {
+        sessionControls.visibility = if (show) View.VISIBLE else View.GONE
+        updateMuteUi()
+    }
+
+    private fun updateMuteUi() {
+        val icon = if (isMuted) R.drawable.ic_mic_off else R.drawable.ic_mic
+        btnMute.setImageResource(icon)
+        tvMuteLabel.text = if (isMuted) "Unmute" else "Mute"
+        btnMute.alpha = if (isMuted) 0.72f else 1f
     }
 
     private fun handleServiceBroadcast(intent: Intent) {
+        if (intent.hasExtra(UltronVoiceService.EXTRA_SESSION_ACTIVE)) {
+            isSessionActive = intent.getBooleanExtra(UltronVoiceService.EXTRA_SESSION_ACTIVE, isSessionActive)
+            showSessionControls(isSessionActive)
+        }
+        if (intent.hasExtra(UltronVoiceService.EXTRA_MUTED)) {
+            isMuted = intent.getBooleanExtra(UltronVoiceService.EXTRA_MUTED, isMuted)
+            updateMuteUi()
+        }
         intent.getStringExtra(UltronVoiceService.EXTRA_PARTIAL)?.let { partial ->
             if (partial.isNotBlank()) {
                 tvCoreCaption.text = "\"$partial\""
@@ -641,6 +708,8 @@ class MainActivity : AppCompatActivity() {
             when (state) {
                 UltronVoiceService.STATE_LISTENING -> {
                     isListening = true
+                    isRequestInFlight = false
+                    removeLoadingIndicator()
                     applyCyberUiState(HudState.LISTENING)
                 }
                 UltronVoiceService.STATE_THINKING -> {

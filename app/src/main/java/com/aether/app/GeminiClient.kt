@@ -49,6 +49,110 @@ Never invent live news, weather, or facts you don't know; state clearly when uns
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     /**
+     * Sends a voice/audio turn (WAV base64) and asks Gemini to STRICTLY gate on wake words.
+     * Returns: "IGNORE" (no wake word / ambient), "WAKE_ONLY" (wake word only), or
+     * "TRANSCRIPT: ...\nREPLY: ..." for a real command.
+     */
+    fun sendAudioMessage(
+        context: Context,
+        apiKey: String,
+        history: List<ConversationTurn>,
+        audioBase64: String,
+        mimeType: String = "audio/wav",
+        instruction: String = "",
+        visionModeActive: Boolean = false,
+        pilotModeActive: Boolean = false,
+        onCallCreated: (Call) -> Unit = {},
+        onSuccess: (String) -> Unit,
+        onError: (message: String, isMissingKey: Boolean) -> Unit
+    ) {
+        val trimmedKey = apiKey.trim()
+        if (trimmedKey.isBlank()) {
+            postToMain { onError("Gemini API key abhi set nahi hai.\nTop-right Settings icon par tap karke apni API key save karo.", true) }
+            return
+        }
+        if (!isNetworkAvailable(context)) {
+            postToMain { onError("Internet connection nahi mila. Wi-Fi ya mobile data check karo.", false) }
+            return
+        }
+        val historySnapshot = history.toList()
+        workerExecutor.execute {
+            try {
+                val systemText = buildString {
+                    append(BASE_SYSTEM_INSTRUCTION.trim())
+                    append("\nYou are running as a background voice assistant. The audio may contain random background conversation. ")
+                    append("ONLY act if the user clearly says the wake word: 'ultron', 'loki', or 'aether' (case-insensitive). ")
+                    append("If NO wake word is present, reply with exactly: IGNORE. ")
+                    append("If the wake word is present but there is NO command/question after it, reply with exactly: WAKE_ONLY. ")
+                    append("If the wake word is present with a command/question, reply in this exact format:\nTRANSCRIPT: <what the user said>\nREPLY: <your helpful spoken reply>. ")
+                    append("For commands, remove the wake word and answer the command. Keep REPLY short, confident, Hinglish-friendly. ")
+                    append(instruction)
+                }
+                val contentsArray = JSONArray()
+                for (turn in historySnapshot.takeLast(12)) {
+                    contentsArray.put(JSONObject().apply {
+                        put("role", turn.role)
+                        put("parts", JSONArray().apply { put(JSONObject().apply { put("text", turn.text) }) })
+                    })
+                }
+                contentsArray.put(JSONObject().apply {
+                    put("role", "user")
+                    put("parts", JSONArray().apply {
+                        put(JSONObject().apply { put("text", "Listen to this audio. Follow the wake-word rules strictly.") })
+                        put(JSONObject().apply {
+                            put("inline_data", JSONObject().apply {
+                                put("mime_type", mimeType)
+                                put("data", audioBase64)
+                            })
+                        })
+                    })
+                })
+                val requestJson = JSONObject().apply {
+                    put("system_instruction", JSONObject().apply {
+                        put("parts", JSONArray().apply { put(JSONObject().apply { put("text", systemText) }) })
+                    })
+                    put("contents", contentsArray)
+                    put("generationConfig", JSONObject().apply {
+                        put("temperature", 0.2)
+                        put("topP", 0.9)
+                        put("maxOutputTokens", 256)
+                    })
+                }
+                val endpointUrl = "$BASE_URL?key=${Uri.encode(trimmedKey)}"
+                val request = Request.Builder()
+                    .url(endpointUrl)
+                    .post(requestJson.toString().toRequestBody(jsonMediaType))
+                    .addHeader("Content-Type", "application/json")
+                    .build()
+                val call = client.newCall(request)
+                postToMain { onCallCreated(call) }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (call.isCanceled()) return
+                        postToMain { onError(formatNetworkException(e), false) }
+                    }
+                    override fun onResponse(call: Call, response: Response) {
+                        if (call.isCanceled()) { response.close(); return }
+                        response.use { res ->
+                            val rawBody = res.body?.string().orEmpty()
+                            if (!res.isSuccessful) {
+                                postToMain { onError(formatHttpError(res.code, rawBody), res.code == 401 || res.code == 403) }
+                                return
+                            }
+                            parseGeminiReply(rawBody).fold(
+                                onSuccess = { reply -> postToMain { onSuccess(reply) } },
+                                onFailure = { err -> postToMain { onError(err.message ?: "Gemini response parse nahi ho saka.", false) } }
+                            )
+                        }
+                    }
+                })
+            } catch (t: Throwable) {
+                postToMain { onError("Request prepare karte waqt error aaya: ${t.localizedMessage ?: t.javaClass.simpleName}", false) }
+            }
+        }
+    }
+
+    /**
      * Sends a multi-turn chat message asynchronously and invokes callbacks on the main thread.
      */
     fun sendMessage(

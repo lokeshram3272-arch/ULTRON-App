@@ -48,7 +48,7 @@
 
     <string name="voice_channel_name">Ultron Core Voice</string>
     <string name="voice_channel_desc">Continuous silent background listening for Ultron</string>
-    <string name="voice_notification_title">Ultron Core Active // Listening</string>
-    <string name="voice_notification_text">Say \"Ultron\", \"Loki\" or \"Aether\"</string>
+    <string name="voice_notification_title">Ultron is listening...</string>
+    <string name="voice_notification_text">Tap to return / Stop</string>
     <string name="missing_gemini_key">Gemini API key abhi set nahi hai.\nTop-right Settings icon par tap karke apni API key save karo.</string>
 </resources>

@@ -9,60 +9,67 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaRecorder
+import android.media.AudioManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.util.Log
 import androidx.core.content.ContextCompat
 import okhttp3.Call
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
-import java.io.File
-import java.io.FileOutputStream
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.abs
-import kotlin.math.sqrt
 
 /**
- * Foreground voice service for Ultron.
+ * Foreground microphone service for Ultron.
  *
- * - Single continuous listening session via AudioRecord (mic opened once) with a
- *   simple energy VoiceActivityDetector. No SpeechRecognizer restart loop, no
- *   RecognizerIntent popup, no vibration/haptic calls.
- * - STRICT wake-word gating: captured utterances are sent to Gemini with an
- *   instruction to IGNORE audio that does not contain "ultron/loki/aether".
- *   "Ultron, <command>" is executed; "Ultron" alone opens a 6s command window
- *   with "Ji Lokesh, boliye".
- * - While TTS is speaking or Gemini is thinking, captured audio is discarded
- *   (no self-listening). After TTS finishes, listening resumes immediately.
+ * Uses a single SpeechRecognizer directly (no RecognizerIntent popup, no
+ * AudioRecord-to-nowhere pipeline) and emits every partial/final phrase to the
+ * UI via EXTRA_DEBUG_HEARD so the user can verify live speech-to-text.
+ *
+ * - Loose multi-alias wake words: ultron / altron / alto / oltron / all tron /
+ *   loki / aether / electron / hey ultron (case-insensitive substring).
+ * - Direct Test Mode: tapping the red Mic opens a command window that accepts
+ *   speech without requiring any wake word.
+ * - No Vibrator / performHapticFeedback; benign recognizer errors are ignored
+ *   quietly and restart after 450ms with brief prompt-sound suppression.
  */
 class UltronVoiceService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val restartHandler = Handler(Looper.getMainLooper())
 
     private lateinit var wakeLock: PowerManager.WakeLock
     private lateinit var ttsManager: AetherTtsManager
 
-    private var audioRecord: AudioRecord? = null
-    private var audioThread: Thread? = null
-    private val running = AtomicBoolean(false)
-
+    private var speechRecognizer: SpeechRecognizer? = null
     private var activeCall: Call? = null
+
     private var isForegroundStarted = false
     private var isDestroying = false
+    private var isListening = false
+    private var isRestartScheduled = false
+    private var isMuting = false
+    private var recreateRecognizerOnRestart = false
+
     private var isSpeaking = false
     private var isThinking = false
     private var sessionActive = false
     private var muted = false
 
+    private var oneShotDirect = false
     private var isCommandWindow = false
-    private var commandWindowRunnable: Runnable? = null
     private var pendingCommandWindow = false
+    private var commandWindowRunnable: Runnable? = null
+
+    private var audioRestoreRunnable: Runnable? = null
+    private var savedPromptVolumes: Pair<Int, Int>? = null
+    private var lastAmplitudeBroadcast = 0L
 
     private var visionMode = false
     private var pilotMode = false
@@ -76,6 +83,24 @@ class UltronVoiceService : Service() {
     private var ttsWatchdog: Runnable? = null
     private var thinkingWatchdog: Runnable? = null
 
+    private val restartRunnable = Runnable {
+        isRestartScheduled = false
+        startListeningCycle()
+    }
+
+    private val healthCheckRunnable = object : Runnable {
+        override fun run() {
+            if (isDestroying) return
+            acquireWakeLock()
+            if (sessionActive && !muted && !isSpeaking && !isThinking &&
+                !isRestartScheduled && !isListening
+            ) {
+                scheduleRestart(0L)
+            }
+            mainHandler.postDelayed(this, HEALTH_CHECK_INTERVAL_MS)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         val powerManager = getSystemService(POWER_SERVICE) as PowerManager
@@ -85,23 +110,25 @@ class UltronVoiceService : Service() {
         ttsManager = AetherTtsManager(this)
         startAsForeground()
         acquireWakeLock()
+        mainHandler.post(healthCheckRunnable)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startAsForeground()
         acquireWakeLock()
         when (intent?.action) {
-            ACTION_START_SESSION -> startSession()
+            ACTION_START_SESSION -> startSession(intent.getBooleanExtra(EXTRA_DIRECT, false))
             ACTION_END_SESSION -> endSession()
             ACTION_MUTE -> setMuted(true)
             ACTION_UNMUTE -> setMuted(false)
             ACTION_TOGGLE_MUTE -> setMuted(!muted)
             ACTION_MIC_TAP -> onMicTapped()
-            ACTION_MINIMIZE -> { /* activity handles moveTaskToBack; service stays alive */ }
+            ACTION_MINIMIZE -> Unit // activity calls moveTaskToBack; service stays alive
             ACTION_PROMPT -> {
                 val text = intent.getStringExtra(EXTRA_TEXT).orEmpty().trim()
                 if (text.isNotEmpty()) {
-                    clearCommandWindow(); pendingCommandWindow = false; handleCommand(text)
+                    clearCommandWindow(); pendingCommandWindow = false; oneShotDirect = false
+                    handleCommand(text)
                 }
             }
             ACTION_SET_MODES -> {
@@ -110,8 +137,10 @@ class UltronVoiceService : Service() {
                 emit { it.putExtra(EXTRA_VISION, visionMode).putExtra(EXTRA_PILOT, pilotMode) }
             }
             ACTION_CLEAR_HISTORY -> {
-                clearCommandWindow(); pendingCommandWindow = false; cancelActiveWork()
+                clearCommandWindow(); pendingCommandWindow = false; oneShotDirect = false
+                cancelActiveWork()
                 conversationHistory.clear(); chatEntries.clear(); emitChatSnapshot()
+                emit { it.putExtra(EXTRA_DEBUG_HEARD, "") }
                 setState(STATE_ONLINE, getString(R.string.core_hint_idle))
             }
             ACTION_SYNC -> {
@@ -128,7 +157,11 @@ class UltronVoiceService : Service() {
             ACTION_STOP_SERVICE -> {
                 endSession(); stopSelf()
             }
-            else -> { /* keep alive */ }
+            else -> {
+                if (sessionActive && !muted && !isSpeaking && !isThinking &&
+                    !isRestartScheduled && !isListening
+                ) scheduleRestart(450L)
+            }
         }
         return START_STICKY
     }
@@ -138,15 +171,20 @@ class UltronVoiceService : Service() {
     override fun onDestroy() {
         isDestroying = true
         clearCommandWindow()
+        restartHandler.removeCallbacksAndMessages(null)
+        mainHandler.removeCallbacks(healthCheckRunnable)
         ttsWatchdog?.let { mainHandler.removeCallbacks(it) }
         thinkingWatchdog?.let { mainHandler.removeCallbacks(it) }
         cancelActiveWork()
-        stopAudioLoop()
+        destroyRecognizer()
         ttsManager.release()
+        restorePromptSounds()
         releaseWakeLock()
         stopForeground(STOP_FOREGROUND_DETACH)
         super.onDestroy()
     }
+
+    // ---------------- Foreground notification & WakeLock ----------------
 
     private fun startAsForeground() {
         if (isForegroundStarted) return
@@ -185,6 +223,7 @@ class UltronVoiceService : Service() {
         val text = if (sessionActive && !muted) "Tap to return / Stop" else "Tap to return"
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             Notification.Builder(this, CHANNEL_ID) else Notification.Builder(this)
+        @Suppress("DEPRECATION")
         return builder
             .setSmallIcon(R.drawable.ic_mic)
             .setContentTitle(title)
@@ -192,6 +231,9 @@ class UltronVoiceService : Service() {
             .setContentIntent(openApp)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setPriority(Notification.PRIORITY_LOW)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setSound(null)
             .addAction(Notification.Action.Builder(0, "Stop", stopIntent).build())
             .build()
     }
@@ -201,56 +243,87 @@ class UltronVoiceService : Service() {
         try { nm.notify(NOTIFICATION_ID, buildNotification()) } catch (_: Exception) {}
     }
 
-    private fun hasMicPermission(): Boolean =
-        ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-
     private fun acquireWakeLock() {
         try { if (!wakeLock.isHeld) wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS) } catch (_: Exception) {}
     }
     private fun releaseWakeLock() { try { if (wakeLock.isHeld) wakeLock.release() } catch (_: Exception) {} }
 
+    private fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    // ---------------- Brief prompt-sound suppression (no beep on restart) ----------------
+
+    private fun mutePromptSoundsTemporarily() {
+        val am = getSystemService(AUDIO_SERVICE) as? AudioManager ?: return
+        if (savedPromptVolumes == null) {
+            savedPromptVolumes = Pair(
+                am.getStreamVolume(AudioManager.STREAM_NOTIFICATION),
+                am.getStreamVolume(AudioManager.STREAM_SYSTEM)
+            )
+        }
+        try {
+            am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 0, AudioManager.FLAG_REMOVE_SOUND_AND_VIBRATE)
+            am.setStreamVolume(AudioManager.STREAM_SYSTEM, 0, AudioManager.FLAG_REMOVE_SOUND_AND_VIBRATE)
+        } catch (_: Exception) {}
+        audioRestoreRunnable?.let { restartHandler.removeCallbacks(it) }
+        val restore = Runnable { restorePromptSounds() }
+        audioRestoreRunnable = restore
+        restartHandler.postDelayed(restore, PROMPT_MUTE_DURATION_MS)
+    }
+
+    private fun restorePromptSounds() {
+        val am = getSystemService(AUDIO_SERVICE) as? AudioManager ?: return
+        val saved = savedPromptVolumes ?: return
+        savedPromptVolumes = null
+        audioRestoreRunnable = null
+        try {
+            am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, saved.first, AudioManager.FLAG_REMOVE_SOUND_AND_VIBRATE)
+            am.setStreamVolume(AudioManager.STREAM_SYSTEM, saved.second, AudioManager.FLAG_REMOVE_SOUND_AND_VIBRATE)
+        } catch (_: Exception) {}
+    }
+
     // ---------------- Session control ----------------
 
-    private fun startSession() {
+    private fun startSession(direct: Boolean) {
         if (!hasMicPermission()) {
-            emit { it.putExtra(EXTRA_ERROR, "Microphone permission required.").putExtra(EXTRA_OPEN_SETTINGS, false) }
-            return
-        }
-        if (sessionActive && audioThread?.isAlive == true) {
-            if (muted) setMuted(false)
-            emitSessionState()
+            debugHeard("Mic permission missing — grant RECORD_AUDIO")
+            emit { it.putExtra(EXTRA_ERROR, "Microphone permission chahiye voice session ke liye.").putExtra(EXTRA_OPEN_SETTINGS, false) }
             return
         }
         sessionActive = true
         muted = false
         emitSessionState()
         refreshNotification()
-        startAudioLoop()
-        setState(STATE_LISTENING, "Listening... say \"Ultron\"")
+        if (direct) openDirectCommandWindow() else setState(STATE_LISTENING, "Listening... say \"Ultron\"")
+        scheduleRestart(0L)
     }
 
     private fun endSession() {
         sessionActive = false
         muted = false
+        oneShotDirect = false
         clearCommandWindow(); pendingCommandWindow = false
         cancelActiveWork()
         ttsManager.stop(); clearTtsWatchdog(); isSpeaking = false
-        stopAudioLoop()
+        restartHandler.removeCallbacks(restartRunnable); isRestartScheduled = false
+        muteRecognizer()
         emitSessionState()
         refreshNotification()
         setState(STATE_ONLINE, getString(R.string.core_hint_idle))
+        emit { it.putExtra(EXTRA_DEBUG_HEARD, "") }
     }
 
     private fun setMuted(value: Boolean) {
         muted = value
         if (muted) {
-            // Stop mic capture while muted (no rapid restart loop; user action resumes).
-            stopAudioLoop()
+            restartHandler.removeCallbacks(restartRunnable)
+            isRestartScheduled = false
+            muteRecognizer()
             setState(STATE_ONLINE, "Muted")
         } else {
             if (sessionActive && !isSpeaking && !isThinking) {
-                startAudioLoop()
                 setState(STATE_LISTENING, "Listening... say \"Ultron\"")
+                scheduleRestart(350L)
             }
         }
         emitSessionState()
@@ -258,164 +331,331 @@ class UltronVoiceService : Service() {
     }
 
     private fun onMicTapped() {
-        if (!sessionActive) { startSession(); return }
-        if (muted) { setMuted(false); return }
-        // active unmuted session: treat as interrupt + open command window listen
-        ttsManager.stop(); clearTtsWatchdog(); isSpeaking = false; isThinking = false
-        cancelActiveWork(); clearCommandWindow()
+        if (!hasMicPermission()) {
+            debugHeard("Mic permission missing — grant RECORD_AUDIO")
+            return
+        }
+        if (!sessionActive) {
+            startSession(direct = true)
+            return
+        }
+        if (muted) setMuted(false)
+        // Direct Test Mode: listen for a command with NO wake word required.
+        ttsManager.stop(); clearTtsWatchdog(); isSpeaking = false
+        cancelActiveWork()
+        openDirectCommandWindow()
+        muteRecognizer()
+        scheduleRestart(120L)
+    }
+
+    private fun openDirectCommandWindow() {
+        oneShotDirect = true
         isCommandWindow = true
-        scheduleCommandWindowExpiry()
-        setState(STATE_LISTENING, "Listening...")
+        scheduleCommandWindowExpiry(8_000L)
+        setState(STATE_LISTENING, "Direct mode — boliye, kuch bhi bolo")
+        debugHeard("Direct mode: listening without wake word")
     }
 
     private fun emitSessionState() {
-        emit { it.putExtra(EXTRA_SESSION_ACTIVE, sessionActive).putExtra(EXTRA_MUTED, muted)
-            .putExtra(EXTRA_STATE, currentState).putExtra(EXTRA_CAPTION, currentCaption) }
+        emit {
+            it.putExtra(EXTRA_SESSION_ACTIVE, sessionActive)
+                .putExtra(EXTRA_MUTED, muted)
+                .putExtra(EXTRA_STATE, currentState)
+                .putExtra(EXTRA_CAPTION, currentCaption)
+        }
     }
 
-    // ---------------- AudioRecord continuous loop (single mic open) ----------------
+    // ---------------- Real SpeechRecognizer pipeline ----------------
 
-    private fun startAudioLoop() {
-        stopAudioLoop()
-        if (!hasMicPermission()) return
-        running.set(true)
-        audioThread = Thread({ audioLoop() }, "ultron-audio-vad").also { it.start() }
-    }
-
-    private fun stopAudioLoop() {
-        running.set(false)
-        try { audioThread?.join(600) } catch (_: Exception) {}
-        audioThread = null
-        try { audioRecord?.stop() } catch (_: Exception) {}
-        try { audioRecord?.release() } catch (_: Exception) {}
-        audioRecord = null
-    }
-
-    private fun audioLoop() {
-        val sampleRate = 16000
-        val channel = AudioFormat.CHANNEL_IN_MONO
-        val format = AudioFormat.ENCODING_PCM_16BIT
-        val minBuf = AudioRecord.getMinBufferSize(sampleRate, channel, format)
-        val bufSize = maxOf(minBuf, sampleRate) // ~1s
-        val recorder = try {
-            AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, sampleRate, channel, format, bufSize)
-        } catch (_: Exception) { null } ?: return
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) { try { recorder.release() } catch (_: Exception) {}; return }
-        audioRecord = recorder
-        try { recorder.startRecording() } catch (_: Exception) { try { recorder.release() } catch (_: Exception) {}; audioRecord = null; return }
-
-        val frame = ShortArray(1024)
-        val speechBuf = ByteArrayOutputStream()
-        var speechMs = 0L
-        var silenceMs = 0L
-        var inSpeech = false
-        val frameMs = (1000L * frame.size) / sampleRate
-        var lastAmpEmit = 0L
-
-        while (running.get() && !isDestroying) {
-            val n = try { recorder.read(frame, 0, frame.size) } catch (_: Exception) { -1 }
-            if (n <= 0) continue
-            val rms = rms(frame, n)
-            val now = System.currentTimeMillis()
-            if (now - lastAmpEmit > 120L) {
-                lastAmpEmit = now
-                val amp = ((rms / 1800.0).coerceIn(0.0, 1.0)).toFloat()
-                mainHandler.post { emit { it.putExtra(EXTRA_AMPLITUDE, amp) } }
+    private fun ensureRecognizer() {
+        if (speechRecognizer != null || isDestroying) return
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            debugHeard("Speech engine unavailable on this device")
+            return
+        }
+        try {
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                setRecognitionListener(recognitionListener)
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "SpeechRecognizer.createSpeechRecognizer failed", e)
+            speechRecognizer = null
+            debugHeard("Speech engine init failed: ${e.localizedMessage ?: "unknown"}")
+        }
+    }
 
-            val activeListen = sessionActive && !muted && !isSpeaking && !isThinking
-            if (!activeListen) {
-                // discard audio while muted/speaking/thinking; keep mic open
-                if (inSpeech) { inSpeech = false; speechBuf.reset(); speechMs = 0L; silenceMs = 0L }
-                continue
+    private fun destroyRecognizer() {
+        restartHandler.removeCallbacks(restartRunnable)
+        isRestartScheduled = false
+        isListening = false
+        val recognizer = speechRecognizer ?: return
+        speechRecognizer = null
+        try { recognizer.stopListening() } catch (_: Exception) {}
+        try { recognizer.cancel() } catch (_: Exception) {}
+        try { recognizer.destroy() } catch (_: Exception) {}
+    }
+
+    /** Cancel listening while Ultron itself is speaking or thinking. */
+    private fun muteRecognizer() {
+        restartHandler.removeCallbacks(restartRunnable)
+        isRestartScheduled = false
+        isListening = false
+        isMuting = true
+        try { speechRecognizer?.stopListening() } catch (_: Exception) {}
+        try { speechRecognizer?.cancel() } catch (_: Exception) {}
+        finally { isMuting = false }
+    }
+
+    private fun scheduleRestart(delayMs: Long) {
+        if (isDestroying || !sessionActive || muted || isSpeaking || isThinking) return
+        restartHandler.removeCallbacks(restartRunnable)
+        isRestartScheduled = true
+        restartHandler.postDelayed(restartRunnable, delayMs)
+    }
+
+    private fun startListeningCycle() {
+        if (isDestroying || !sessionActive || muted || isSpeaking || isThinking) return
+        if (!hasMicPermission()) {
+            debugHeard("Mic permission missing — grant RECORD_AUDIO")
+            scheduleRestart(2_000L)
+            return
+        }
+        acquireWakeLock()
+        if (recreateRecognizerOnRestart) {
+            recreateRecognizerOnRestart = false
+            destroyRecognizer()
+        }
+        ensureRecognizer()
+        val recognizer = speechRecognizer
+        if (recognizer == null) {
+            scheduleRestart(1_000L)
+            return
+        }
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "en-IN")
+            // Let Android pick the best available STT engine (usually Google online en-IN)
+            // instead of forcing a weak on-device model.
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        }
+        // Suppress Android's start-listening chime around each restart.
+        mutePromptSoundsTemporarily()
+
+        try {
+            recognizer.startListening(intent)
+        } catch (e: Exception) {
+            Log.w(TAG, "startListening failed", e)
+            recreateRecognizerOnRestart = true
+            scheduleRestart(450L)
+        }
+    }
+
+    private val recognitionListener = object : RecognitionListener {
+
+        override fun onReadyForSpeech(params: Bundle?) {
+            isListening = true
+            isRestartScheduled = false
+            acquireWakeLock()
+            if (!isMuting && currentState != STATE_LISTENING) {
+                setState(STATE_LISTENING, if (isCommandWindow || oneShotDirect)
+                    "Direct mode — boliye" else "Listening... say \"Ultron\"")
             }
+        }
 
-            val isVoice = rms > VAD_THRESHOLD
-            if (isVoice) {
-                inSpeech = true
-                silenceMs = 0L
-                speechMs += frameMs
-                appendPcm(speechBuf, frame, n)
-                // cap utterance length
-                if (speechMs >= MAX_UTTERANCE_MS) {
-                    val bytes = speechBuf.toByteArray(); speechBuf.reset(); inSpeech = false; speechMs = 0; silenceMs = 0
-                    dispatchUtterance(bytes, sampleRate)
+        override fun onBeginningOfSpeech() = Unit
+
+        override fun onRmsChanged(rmsdB: Float) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - lastAmplitudeBroadcast < 90L) return
+            lastAmplitudeBroadcast = now
+            val amp = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+            emit { it.putExtra(EXTRA_AMPLITUDE, amp) }
+        }
+
+        override fun onBufferReceived(buffer: ByteArray?) = Unit
+
+        override fun onEndOfSpeech() {
+            isListening = false
+            emit { it.putExtra(EXTRA_AMPLITUDE, 0f) }
+        }
+
+        override fun onError(error: Int) {
+            isListening = false
+            emit { it.putExtra(EXTRA_AMPLITUDE, 0f) }
+            if (isMuting) return
+
+            val benign = error == SpeechRecognizer.ERROR_NO_MATCH ||
+                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+                error == SpeechRecognizer.ERROR_CLIENT ||
+                error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                error == SpeechRecognizer.ERROR_TOO_MANY_REQUESTS
+            if (!benign) {
+                val reason = when (error) {
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Mic permission missing"
+                    SpeechRecognizer.ERROR_AUDIO -> "Mic/audio capture error"
+                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Speech network error"
+                    SpeechRecognizer.ERROR_SERVER, SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> "Speech server error"
+                    else -> "Speech engine error $error"
                 }
-            } else if (inSpeech) {
-                silenceMs += frameMs
-                appendPcm(speechBuf, frame, n)
-                if (silenceMs >= END_SILENCE_MS) {
-                    val bytes = speechBuf.toByteArray(); speechBuf.reset(); inSpeech = false
-                    val dur = speechMs; speechMs = 0; silenceMs = 0
-                    if (dur >= MIN_SPEECH_MS) dispatchUtterance(bytes, sampleRate)
+                Log.w(TAG, "SpeechRecognizer error: $error ($reason)")
+                debugHeard("Speech error: $reason")
+            }
+            if (error == SpeechRecognizer.ERROR_CLIENT ||
+                error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                error == SpeechRecognizer.ERROR_SERVER_DISCONNECTED
+            ) {
+                recreateRecognizerOnRestart = true
+            }
+            val delay = if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) 2_000L else 450L
+            scheduleRestart(delay)
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            val partial = partialResults
+                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (partial.isNotBlank()) {
+                emit {
+                    it.putExtra(EXTRA_PARTIAL, partial)
+                        .putExtra(EXTRA_DEBUG_HEARD, "Heard: \"$partial\"")
                 }
+            }
+        }
+
+        override fun onResults(results: Bundle?) {
+            isListening = false
+            emit { it.putExtra(EXTRA_AMPLITUDE, 0f) }
+            val spoken = results
+                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (spoken.isBlank()) {
+                scheduleRestart(450L)
+                return
+            }
+            debugHeard("Heard: \"$spoken\"")
+            processHeardSpeech(spoken)
+        }
+
+        override fun onEvent(eventType: Int, params: Bundle?) = Unit
+    }
+
+    // ---------------- Wake-word parsing (loose multi-alias) ----------------
+
+    private fun processHeardSpeech(spoken: String) {
+        val parsed = parseWakeWord(spoken)
+        val direct = oneShotDirect || isCommandWindow
+        oneShotDirect = false
+
+        if (!parsed.hasWakeWord && !direct) {
+            // Ambient speech without wake word: never hit Gemini, keep looping.
+            scheduleRestart(450L)
+            return
+        }
+        if (parsed.hasWakeWord) clearCommandWindow()
+
+        val command = parsed.command
+        if (command.isBlank()) {
+            if (parsed.hasWakeWord) {
+                pendingCommandWindow = true
+                speakReply("Ji Lokesh, boliye", recordInChat = false)
             } else {
-                // idle silence: keep buffer empty
-                if (speechBuf.size() > 0) speechBuf.reset()
+                clearCommandWindow()
+                setState(STATE_LISTENING, "Listening... say \"Ultron\"")
+                scheduleRestart(450L)
+            }
+            return
+        }
+
+        clearCommandWindow()
+        val lower = normalize(command)
+        when {
+            lower.contains("chat box open") || lower.contains("chat kholo") ||
+                lower.contains("open chat") || lower.contains("chat box kholo") -> {
+                emit { it.putExtra(EXTRA_UI_COMMAND, UI_OPEN_CHAT) }
+                setState(STATE_LISTENING, "Chat box open kar diya.")
+                scheduleRestart(450L)
+                return
+            }
+            lower.contains("chat band karo") || lower.contains("close chat") ||
+                lower.contains("chat close karo") -> {
+                emit { it.putExtra(EXTRA_UI_COMMAND, UI_CLOSE_CHAT) }
+                setState(STATE_LISTENING, "Chat box band kar diya.")
+                scheduleRestart(450L)
+                return
             }
         }
-
-        try { recorder.stop() } catch (_: Exception) {}
-        try { recorder.release() } catch (_: Exception) {}
-        if (audioRecord === recorder) audioRecord = null
+        handleCommand(command)
     }
 
-    private fun rms(frame: ShortArray, n: Int): Double {
-        var sum = 0.0
-        for (i in 0 until n) { val v = frame[i].toDouble(); sum += v * v }
-        return sqrt(sum / n)
-    }
+    private data class WakeParse(val hasWakeWord: Boolean, val command: String)
 
-    private fun appendPcm(out: ByteArrayOutputStream, frame: ShortArray, n: Int) {
-        for (i in 0 until n) {
-            val s = frame[i].toInt()
-            out.write(s and 0xFF)
-            out.write((s shr 8) and 0xFF)
+    /** Case-insensitive loose matching on all common Indian STT variants. */
+    private fun parseWakeWord(spoken: String): WakeParse {
+        val lower = normalize(spoken)
+        var bestAlias: String? = null
+        var bestIndex = Int.MAX_VALUE
+        for (alias in WAKE_ALIASES) {
+            val idx = lower.indexOf(alias)
+            if (idx >= 0 && (idx < bestIndex || (idx == bestIndex && alias.length > (bestAlias?.length ?: 0)))) {
+                bestIndex = idx
+                bestAlias = alias
+            }
         }
-        // safety cap ~30s
-        if (out.size() > 16000 * 2 * 30) {
-            val arr = out.toByteArray()
-            out.reset()
-            out.write(arr, arr.size - 16000 * 2 * 20, 16000 * 2 * 20)
-        }
+        val alias = bestAlias ?: return WakeParse(false, spoken.trim())
+        // Slice the normalized string (not raw spoken) so collapsed spaces never shift indices.
+        var command = lower.substring(minOf(lower.length, bestIndex + alias.length))
+            .trimStart(' ', ',', '.', '!', '?', ':', ';', '-', '"', '\'')
+        val filler = Regex(
+            "^(?:(?:hey|hello|ok|okay|obo|oos|sun|suno|listen|boliye|bolo)\\b[\\s,:.-]*)+"
+        )
+        command = command.replace(filler, "").trim()
+        return WakeParse(true, command)
     }
 
-    private fun dispatchUtterance(pcm: ByteArray, sampleRate: Int) {
-        if (pcm.isEmpty() || isDestroying) return
-        if (!sessionActive || muted || isSpeaking || isThinking) return
-        val wav = pcmToWav(pcm, sampleRate)
-        val b64 = android.util.Base64.encodeToString(wav, android.util.Base64.NO_WRAP)
-        mainHandler.post { handleAudioCommand(b64) }
-    }
+    private fun normalize(raw: String): String =
+        raw.lowercase(Locale.ROOT)
+            .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
 
-    private fun pcmToWav(pcm: ByteArray, sampleRate: Int): ByteArray {
-        val total = 36 + pcm.size
-        val out = ByteArrayOutputStream(total + 8)
-        fun w32(v: Int) { out.write(v and 0xFF); out.write((v shr 8) and 0xFF); out.write((v shr 16) and 0xFF); out.write((v shr 24) and 0xFF) }
-        fun w16(v: Int) { out.write(v and 0xFF); out.write((v shr 8) and 0xFF) }
-        out.write("RIFF".toByteArray()); w32(total); out.write("WAVE".toByteArray())
-        out.write("fmt ".toByteArray()); w32(16); w16(1); w16(1); w32(sampleRate); w32(sampleRate * 2); w16(2); w16(16)
-        out.write("data".toByteArray()); w32(pcm.size); out.write(pcm)
-        return out.toByteArray()
-    }
-
-    // ---------------- Text command (typed chat) ----------------
+    // ---------------- Gemini brain + ElevenLabs/Android TTS ----------------
 
     private fun handleCommand(prompt: String) {
-        if (isDestroying || prompt.isBlank()) return
+        if (isDestroying || prompt.isBlank()) {
+            scheduleRestart(450L)
+            return
+        }
         cancelActiveWork()
         isThinking = true
-        setState(STATE_THINKING, getString(R.string.thinking_text))
+        isSpeaking = false
+        muteRecognizer()
+
         recordChatEntry(ChatEntry(SENDER_USER, prompt))
-        emit { it.putExtra(EXTRA_USER_MESSAGE, prompt) }
+        emit {
+            it.putExtra(EXTRA_USER_MESSAGE, prompt)
+                .putExtra(EXTRA_TRANSCRIPT, prompt)
+        }
+        setState(STATE_THINKING, getString(R.string.thinking_text))
+        emit { it.putExtra(EXTRA_CAPTION, prompt) }
 
         val watchdog = Runnable {
             if (!isThinking) return@Runnable
             try { activeCall?.cancel() } catch (_: Exception) {}
-            activeCall = null; isThinking = false
+            activeCall = null
+            isThinking = false
             val msg = "Ultron ka response timeout ho gaya. Dobara bolo."
-            recordChatEntry(ChatEntry(SENDER_ERROR, msg)); emit { it.putExtra(EXTRA_ERROR, msg).putExtra(EXTRA_OPEN_SETTINGS, false) }
-            setState(if (sessionActive) STATE_LISTENING else STATE_ONLINE, if (sessionActive) "Listening... say \"Ultron\"" else getString(R.string.core_hint_idle))
+            recordChatEntry(ChatEntry(SENDER_ERROR, msg))
+            emit { it.putExtra(EXTRA_ERROR, msg).putExtra(EXTRA_OPEN_SETTINGS, false) }
+            debugHeard("Gemini timeout — dobara bolo")
+            setState(STATE_LISTENING, "Listening... say \"Ultron\"")
+            scheduleRestart(450L)
         }
         thinkingWatchdog = watchdog
         mainHandler.postDelayed(watchdog, GEMINI_TIMEOUT_MS)
@@ -426,7 +666,9 @@ class UltronVoiceService : Service() {
             val message = getString(R.string.missing_gemini_key)
             recordChatEntry(ChatEntry(SENDER_ERROR, message, true))
             emit { it.putExtra(EXTRA_ERROR, message).putExtra(EXTRA_OPEN_SETTINGS, true) }
-            setState(if (sessionActive) STATE_LISTENING else STATE_ONLINE, getString(R.string.core_hint_idle)); return
+            debugHeard("API key missing — Settings me Gemini key save karo")
+            setState(STATE_ONLINE, "API key missing")
+            return
         }
 
         val historySnapshot = conversationHistory.toList()
@@ -440,138 +682,56 @@ class UltronVoiceService : Service() {
             onCallCreated = { call -> activeCall = call },
             onSuccess = { reply ->
                 if (isDestroying) return@sendMessage
-                thinkingWatchdog?.let { mainHandler.removeCallbacks(it) }; thinkingWatchdog = null
+                mainHandler.removeCallbacks(watchdog); thinkingWatchdog = null
                 activeCall = null; isThinking = false
+
                 conversationHistory.add(ConversationTurn("user", prompt))
                 conversationHistory.add(ConversationTurn("model", reply))
                 trimHistory()
+
                 recordChatEntry(ChatEntry(SENDER_BOT, reply))
                 emit { it.putExtra(EXTRA_BOT_REPLY, reply) }
                 speakReply(reply, recordInChat = false)
             },
             onError = { errorText, isMissingKey ->
                 if (isDestroying) return@sendMessage
-                thinkingWatchdog?.let { mainHandler.removeCallbacks(it) }; thinkingWatchdog = null
+                mainHandler.removeCallbacks(watchdog); thinkingWatchdog = null
                 activeCall = null; isThinking = false
+
                 recordChatEntry(ChatEntry(SENDER_ERROR, errorText, isMissingKey))
                 emit { it.putExtra(EXTRA_ERROR, errorText).putExtra(EXTRA_OPEN_SETTINGS, isMissingKey) }
-                setState(if (sessionActive) STATE_LISTENING else STATE_ONLINE, if (sessionActive) "Listening... say \"Ultron\"" else getString(R.string.core_hint_idle))
+                debugHeard("Gemini error: ${errorText.lineSequence().firstOrNull().orEmpty().take(120)}")
+                setState(STATE_LISTENING, "Listening... say \"Ultron\"")
+                scheduleRestart(450L)
             }
         )
     }
-
-    // ---------------- Gemini audio command handling (wake-word gated by instruction) ----------------
-
-    private fun handleAudioCommand(audioBase64: String) {
-        if (isDestroying || isThinking || isSpeaking) return
-        cancelActiveWork()
-        isThinking = true
-        setState(STATE_THINKING, getString(R.string.thinking_text))
-
-        val watchdog = Runnable {
-            if (!isThinking) return@Runnable
-            try { activeCall?.cancel() } catch (_: Exception) {}
-            activeCall = null; isThinking = false
-            val msg = "Ultron ka response timeout ho gaya. Dobara bolo."
-            recordChatEntry(ChatEntry(SENDER_ERROR, msg)); emit { it.putExtra(EXTRA_ERROR, msg).putExtra(EXTRA_OPEN_SETTINGS, false) }
-            setState(STATE_LISTENING, "Listening... say \"Ultron\"")
-        }
-        thinkingWatchdog = watchdog
-        mainHandler.postDelayed(watchdog, GEMINI_TIMEOUT_MS)
-
-        val geminiKey = AetherPrefs.getGeminiKey(this)
-        if (geminiKey.isBlank()) {
-            mainHandler.removeCallbacks(watchdog); thinkingWatchdog = null; isThinking = false
-            val message = getString(R.string.missing_gemini_key)
-            recordChatEntry(ChatEntry(SENDER_ERROR, message, true))
-            emit { it.putExtra(EXTRA_ERROR, message).putExtra(EXTRA_OPEN_SETTINGS, true) }
-            setState(STATE_ONLINE, "API key missing"); return
-        }
-
-        val historySnapshot = conversationHistory.toList()
-        val windowHint = if (isCommandWindow) "A wake word was already heard. The next utterance is the user's command." else "Only act if wake word ultron/loki/aether is clearly spoken."
-        GeminiClient.sendAudioMessage(
-            context = applicationContext,
-            apiKey = geminiKey,
-            history = historySnapshot,
-            audioBase64 = audioBase64,
-            mimeType = "audio/wav",
-            instruction = windowHint,
-            visionModeActive = visionMode,
-            pilotModeActive = pilotMode,
-            onCallCreated = { call -> activeCall = call },
-            onSuccess = { reply ->
-                if (isDestroying) return@sendAudioMessage
-                thinkingWatchdog?.let { mainHandler.removeCallbacks(it) }; thinkingWatchdog = null
-                activeCall = null; isThinking = false
-                handleModelReply(reply)
-            },
-            onError = { errorText, isMissingKey ->
-                if (isDestroying) return@sendAudioMessage
-                thinkingWatchdog?.let { mainHandler.removeCallbacks(it) }; thinkingWatchdog = null
-                activeCall = null; isThinking = false
-                recordChatEntry(ChatEntry(SENDER_ERROR, errorText, isMissingKey))
-                emit { it.putExtra(EXTRA_ERROR, errorText).putExtra(EXTRA_OPEN_SETTINGS, isMissingKey) }
-                setState(if (sessionActive) STATE_LISTENING else STATE_ONLINE, if (sessionActive) "Listening... say \"Ultron\"" else getString(R.string.core_hint_idle))
-            }
-        )
-    }
-
-    private fun handleModelReply(raw: String) {
-        val reply = raw.trim()
-        val upper = reply.uppercase(Locale.ROOT)
-        if (upper == "IGNORE" || upper == "[[IGNORE]]" || reply.isBlank()) {
-            // Ambient/no-wake-word audio: do nothing, keep listening silently.
-            if (isCommandWindow) {
-                // command window heard nothing useful; keep window until expiry
-                setState(STATE_LISTENING, "Listening...")
-            } else {
-                setState(if (sessionActive) STATE_LISTENING else STATE_ONLINE, if (sessionActive) "Listening... say \"Ultron\"" else getString(R.string.core_hint_idle))
-            }
-            return
-        }
-        if (upper == "WAKE_ONLY" || upper == "[[WAKE_ONLY]]") {
-            clearCommandWindow(); pendingCommandWindow = true
-            speakReply("Ji Lokesh, boliye", recordInChat = false)
-            return
-        }
-        // Real command reply
-        clearCommandWindow(); pendingCommandWindow = false
-        // Try to split "TRANSCRIPT: ...\nREPLY: ..." format
-        val transcript = Regex("(?im)^TRANSCRIPT:\\s*(.+)$").find(reply)?.groupValues?.get(1)?.trim().orEmpty()
-        val answer = Regex("(?is)^REPLY:\\s*(.+)$").find(reply)?.groupValues?.get(1)?.trim()
-            ?: reply.replace(Regex("(?im)^TRANSCRIPT:.*$"), "").trim().ifBlank { reply }
-        if (transcript.isNotBlank() && !transcript.equals("IGNORE", true)) {
-            recordChatEntry(ChatEntry(SENDER_USER, transcript))
-            emit { it.putExtra(EXTRA_TRANSCRIPT, transcript); it.putExtra(EXTRA_USER_MESSAGE, transcript) }
-        }
-        conversationHistory.add(ConversationTurn("user", transcript.ifBlank { "(voice command)" }))
-        conversationHistory.add(ConversationTurn("model", answer))
-        trimHistory()
-        recordChatEntry(ChatEntry(SENDER_BOT, answer))
-        emit { it.putExtra(EXTRA_BOT_REPLY, answer) }
-        speakReply(answer, recordInChat = false)
-    }
-
-    // ---------------- TTS ----------------
 
     private fun speakReply(text: String, recordInChat: Boolean) {
         if (isDestroying || text.isBlank()) {
             pendingCommandWindow = false
-            setState(if (sessionActive) STATE_LISTENING else STATE_ONLINE, if (sessionActive) "Listening... say \"Ultron\"" else getString(R.string.core_hint_idle))
+            setState(STATE_LISTENING, "Listening... say \"Ultron\"")
+            scheduleRestart(450L)
             return
         }
         if (recordInChat) {
             recordChatEntry(ChatEntry(SENDER_BOT, text)); emit { it.putExtra(EXTRA_BOT_REPLY, text) }
         }
         isThinking = false; isSpeaking = true
+        muteRecognizer()
         setState(STATE_SPEAKING, text)
         armTtsWatchdog(text)
+
         ttsManager.speak(
             text = text,
             elevenLabsApiKey = AetherPrefs.getElevenLabsKey(this),
             voiceId = AetherPrefs.getVoiceId(this),
-            onStart = { if (!isDestroying && isSpeaking) { setState(STATE_SPEAKING, text); armTtsWatchdog(text) } },
+            onStart = {
+                if (!isDestroying && isSpeaking) {
+                    setState(STATE_SPEAKING, text)
+                    armTtsWatchdog(text)
+                }
+            },
             onFinished = { if (!isDestroying) finishSpeaking() }
         )
     }
@@ -584,28 +744,31 @@ class UltronVoiceService : Service() {
         pendingCommandWindow = false
         if (openWindow) {
             isCommandWindow = true
-            scheduleCommandWindowExpiry()
+            scheduleCommandWindowExpiry(COMMAND_WINDOW_MS)
             setState(STATE_LISTENING, "Listening...")
         } else {
-            setState(if (sessionActive) STATE_LISTENING else STATE_ONLINE, if (sessionActive) "Listening... say \"Ultron\"" else getString(R.string.core_hint_idle))
+            setState(if (sessionActive) STATE_LISTENING else STATE_ONLINE,
+                if (sessionActive) "Listening... say \"Ultron\"" else getString(R.string.core_hint_idle))
         }
-        // AudioRecord loop is still running (single continuous session) — it will
-        // resume processing frames automatically because isSpeaking is now false.
+        scheduleRestart(450L)
     }
 
-    private fun scheduleCommandWindowExpiry() {
+    private fun scheduleCommandWindowExpiry(durationMs: Long) {
         commandWindowRunnable?.let { mainHandler.removeCallbacks(it) }
         val r = Runnable {
             if (!isCommandWindow || isDestroying) return@Runnable
             isCommandWindow = false
-            setState(if (sessionActive) STATE_LISTENING else STATE_ONLINE, if (sessionActive) "Listening... say \"Ultron\"" else getString(R.string.core_hint_idle))
+            oneShotDirect = false
+            setState(if (sessionActive) STATE_LISTENING else STATE_ONLINE,
+                if (sessionActive) "Listening... say \"Ultron\"" else getString(R.string.core_hint_idle))
         }
         commandWindowRunnable = r
-        mainHandler.postDelayed(r, COMMAND_WINDOW_MS)
+        mainHandler.postDelayed(r, durationMs)
     }
 
     private fun clearCommandWindow() {
-        commandWindowRunnable?.let { mainHandler.removeCallbacks(it) }; commandWindowRunnable = null
+        commandWindowRunnable?.let { mainHandler.removeCallbacks(it) }
+        commandWindowRunnable = null
         isCommandWindow = false
     }
 
@@ -623,12 +786,20 @@ class UltronVoiceService : Service() {
         try { activeCall?.cancel() } catch (_: Exception) {}; activeCall = null; isThinking = false
     }
 
-    // ---------------- helpers ----------------
+    // ---------------- UI broadcasts ----------------
+
+    private fun debugHeard(text: String) {
+        emit { it.putExtra(EXTRA_DEBUG_HEARD, text) }
+    }
 
     private fun setState(state: String, caption: String) {
         currentState = state; currentCaption = caption
-        emit { it.putExtra(EXTRA_STATE, state).putExtra(EXTRA_CAPTION, caption)
-            .putExtra(EXTRA_SESSION_ACTIVE, sessionActive).putExtra(EXTRA_MUTED, muted) }
+        emit {
+            it.putExtra(EXTRA_STATE, state)
+                .putExtra(EXTRA_CAPTION, caption)
+                .putExtra(EXTRA_SESSION_ACTIVE, sessionActive)
+                .putExtra(EXTRA_MUTED, muted)
+        }
     }
 
     private fun recordChatEntry(entry: ChatEntry) {
@@ -660,6 +831,8 @@ class UltronVoiceService : Service() {
     private data class ChatEntry(val sender: String, val text: String, val actionOpenSettings: Boolean = false)
 
     companion object {
+        private const val TAG = "UltronVoice"
+
         const val ACTION_START_SESSION = "com.aether.app.voice.START_SESSION"
         const val ACTION_END_SESSION = "com.aether.app.voice.END_SESSION"
         const val ACTION_MUTE = "com.aether.app.voice.MUTE"
@@ -677,6 +850,7 @@ class UltronVoiceService : Service() {
         const val EXTRA_STATE = "state"
         const val EXTRA_CAPTION = "caption"
         const val EXTRA_PARTIAL = "partial"
+        const val EXTRA_DEBUG_HEARD = "debug_heard"
         const val EXTRA_AMPLITUDE = "amplitude"
         const val EXTRA_TRANSCRIPT = "transcript"
         const val EXTRA_USER_MESSAGE = "user_message"
@@ -690,6 +864,7 @@ class UltronVoiceService : Service() {
         const val EXTRA_PILOT = "pilot"
         const val EXTRA_SESSION_ACTIVE = "session_active"
         const val EXTRA_MUTED = "muted"
+        const val EXTRA_DIRECT = "direct"
 
         const val STATE_ONLINE = "ONLINE"
         const val STATE_LISTENING = "LISTENING"
@@ -707,16 +882,18 @@ class UltronVoiceService : Service() {
         private const val CHANNEL_ID = "ultron_core_voice"
         private const val WAKE_LOCK_TAG = "Ultron::ContinuousVoice"
         private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1_000L
+        private const val HEALTH_CHECK_INTERVAL_MS = 5_000L
+        private const val PROMPT_MUTE_DURATION_MS = 450L
         private const val GEMINI_TIMEOUT_MS = 60_000L
         private const val MAX_HISTORY_TURNS = 20
         private const val MAX_CHAT_ENTRIES = 40
         private const val COMMAND_WINDOW_MS = 6_000L
 
-        // VAD tuning
-        private const val VAD_THRESHOLD = 900.0
-        private const val END_SILENCE_MS = 900L
-        private const val MIN_SPEECH_MS = 450L
-        private const val MAX_UTTERANCE_MS = 12_000L
+        // Longest-first so "hey ultron" / "all tron" win over shorter substrings.
+        private val WAKE_ALIASES = listOf(
+            "hey ultron", "all tron", "electron", "altron", "oltron",
+            "ultron", "alto", "loki", "aether"
+        )
 
         fun start(context: Context) {
             ContextCompat.startForegroundService(context, Intent(context, UltronVoiceService::class.java))

@@ -201,10 +201,30 @@
             android:text="@string/core_hint_idle"
             android:textColor="@color/aether_text_secondary"
             android:textSize="12.5sp"
-            app:layout_constraintBottom_toTopOf="@id/modePillsRow"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintStart_toStartOf="parent"
             app:layout_constraintTop_toBottomOf="@id/statusRow" />
+
+        <!-- Live speech-to-text debug line: shows exactly what Ultron hears -->
+        <TextView
+            android:id="@+id/tvHeardDebug"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:alpha="0.80"
+            android:ellipsize="end"
+            android:fontFamily="monospace"
+            android:gravity="center"
+            android:maxLines="2"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:textColor="#FFB066"
+            android:textSize="11sp"
+            android:visibility="gone"
+            app:layout_constraintBottom_toTopOf="@id/modePillsRow"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toBottomOf="@id/tvCoreCaption" />
 
         <LinearLayout
             android:id="@+id/modePillsRow"
@@ -217,7 +237,7 @@
             app:layout_constraintBottom_toBottomOf="parent"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintStart_toStartOf="parent"
-            app:layout_constraintTop_toBottomOf="@id/tvCoreCaption">
+            app:layout_constraintTop_toBottomOf="@id/tvHeardDebug">
 
             <LinearLayout
                 android:id="@+id/pillVisionMode"

@@ -76,6 +76,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusDot: View
     private lateinit var tvStatus: TextView
     private lateinit var tvCoreCaption: TextView
+    private lateinit var tvHeardDebug: TextView
 
     private lateinit var pillVisionMode: View
     private lateinit var visionDot: View
@@ -147,10 +148,11 @@ class MainActivity : AppCompatActivity() {
     ) { granted ->
         if (granted) {
             ensureVoiceService()
-            sendToService(UltronVoiceService.ACTION_START_SESSION)
+            sendToService(UltronVoiceService.ACTION_START_SESSION) { it.putExtra(UltronVoiceService.EXTRA_DIRECT, true) }
             showSessionControls(true)
         } else {
             tvCoreCaption.text = "Microphone permission chahiye voice session ke liye."
+            showHeardDebug("Mic permission missing — allow RECORD_AUDIO")
         }
     }
 
@@ -275,6 +277,7 @@ class MainActivity : AppCompatActivity() {
         statusDot = findViewById(R.id.statusDot)
         tvStatus = findViewById(R.id.tvStatus)
         tvCoreCaption = findViewById(R.id.tvCoreCaption)
+        tvHeardDebug = findViewById(R.id.tvHeardDebug)
 
         pillVisionMode = findViewById(R.id.pillVisionMode)
         visionDot = findViewById(R.id.visionDot)
@@ -602,12 +605,13 @@ class MainActivity : AppCompatActivity() {
         }
         ensureVoiceService()
         if (!isSessionActive) {
-            sendToService(UltronVoiceService.ACTION_START_SESSION)
+            // Test Mode: first tap on the red Mic listens directly, no wake word needed.
+            sendToService(UltronVoiceService.ACTION_START_SESSION) { it.putExtra(UltronVoiceService.EXTRA_DIRECT, true) }
             showSessionControls(true)
         } else if (isMuted) {
             sendToService(UltronVoiceService.ACTION_UNMUTE)
         } else {
-            // active session tap: interrupt / command window
+            // Active session tap: direct command window (no wake word needed).
             sendToService(UltronVoiceService.ACTION_MIC_TAP)
         }
     }
@@ -625,6 +629,12 @@ class MainActivity : AppCompatActivity() {
         showSessionControls(false)
         applyCyberUiState(HudState.ONLINE)
         tvCoreCaption.text = getString(R.string.core_hint_idle)
+        showHeardDebug("")
+    }
+
+    private fun showHeardDebug(text: String) {
+        tvHeardDebug.text = text
+        tvHeardDebug.visibility = if (text.isBlank()) View.GONE else View.VISIBLE
     }
 
     private fun minimizeSession() {
@@ -646,6 +656,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleServiceBroadcast(intent: Intent) {
+        intent.getStringExtra(UltronVoiceService.EXTRA_DEBUG_HEARD)?.let { heard ->
+            showHeardDebug(heard)
+        }
         if (intent.hasExtra(UltronVoiceService.EXTRA_SESSION_ACTIVE)) {
             isSessionActive = intent.getBooleanExtra(UltronVoiceService.EXTRA_SESSION_ACTIVE, isSessionActive)
             showSessionControls(isSessionActive)

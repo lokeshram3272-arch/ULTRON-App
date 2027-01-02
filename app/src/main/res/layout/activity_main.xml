@@ -303,6 +303,39 @@
                     android:textSize="10sp"
                     android:textStyle="bold" />
             </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/pillDataMode"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginStart="10dp"
+                android:background="@drawable/bg_mode_pill_idle"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp">
+
+                <View
+                    android:id="@+id/dataDot"
+                    android:layout_width="6dp"
+                    android:layout_height="6dp"
+                    android:alpha="0.55"
+                    android:background="@drawable/bg_status_dot" />
+
+                <TextView
+                    android:id="@+id/tvDataMode"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="7dp"
+                    android:fontFamily="monospace"
+                    android:letterSpacing="0.10"
+                    android:text="@string/mode_data"
+                    android:textColor="@color/aether_text_secondary"
+                    android:textSize="10sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
         </LinearLayout>
     </androidx.constraintlayout.widget.ConstraintLayout>
 
@@ -467,6 +500,39 @@
             </LinearLayout>
         </LinearLayout>
     </androidx.constraintlayout.widget.ConstraintLayout>
+
+    <!-- Full-Screen Real-Time Telemetry / Analytics HUD (VISION / DATA toggle) -->
+    <FrameLayout
+        android:id="@+id/telemetryOverlay"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:background="#04070B"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent">
+
+        <com.aether.app.TelemetryHudView
+            android:id="@+id/telemetryHudView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+
+        <ImageButton
+            android:id="@+id/btnCloseTelemetry"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:layout_gravity="top|end"
+            android:layout_marginTop="12dp"
+            android:layout_marginEnd="16dp"
+            android:background="@drawable/bg_chip_action"
+            android:contentDescription="@string/telemetry_desc"
+            android:padding="9dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_close" />
+    </FrameLayout>
 
     <!-- Hidden Slide-Up Glassmorphism Chat Sheet -->
     <View

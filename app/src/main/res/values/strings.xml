@@ -17,6 +17,9 @@
 
     <string name="mode_vision">VISION MODE</string>
     <string name="mode_pilot">PILOT MODE</string>
+    <string name="mode_data">DATA HUD</string>
+    <string name="telemetry_desc">Close telemetry view</string>
+    <string name="voice_channel_desc">Active only during a push-to-talk voice turn</string>
 
     <string name="ultron_face_desc">Ultron cybernetic AI core</string>
     <string name="sheet_title">NEURAL TRANSCRIPT</string>
@@ -47,7 +50,6 @@
     <string name="settings_status_line">Gemini: %1$s  •  ElevenLabs: %2$s</string>
 
     <string name="voice_channel_name">Ultron Core Voice</string>
-    <string name="voice_channel_desc">Continuous silent background listening for Ultron</string>
     <string name="voice_notification_title">Ultron is listening...</string>
     <string name="voice_notification_text">Tap to return / Stop</string>
     <string name="missing_gemini_key">Gemini API key abhi set nahi hai.\nTop-right Settings icon par tap karke apni API key save karo.</string>

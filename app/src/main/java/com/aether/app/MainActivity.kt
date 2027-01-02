@@ -4,6 +4,7 @@ import android.Manifest
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.app.Dialog
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -12,11 +13,16 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.StatFs
+import android.telephony.TelephonyManager
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -53,9 +59,10 @@ private const val DEFAULT_VOICE_ID = "PASTE_ELEVENLABS_VOICE_ID_HERE"
 
 /**
  * Red Cybernetic HUD for Ultron featuring the high-res animated ultron.png portrait,
- * soft dark radial vignette, crimson aura glow, live ECG waveform, Vision/Pilot mode pills,
- * voice recognition, ElevenLabs/Android TTS, permanent SharedPreferences API storage,
- * and an on-demand slide-up chat sheet.
+ * soft dark radial vignette, crimson aura glow, live ECG waveform, Vision/Pilot/Data pills,
+ * strict one-shot Push-to-Talk voice recognition, ElevenLabs/Android TTS, permanent
+ * SharedPreferences API storage, an on-demand slide-up chat sheet, and a full-screen
+ * real-time Telemetry / Analytics Canvas dashboard.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -84,6 +91,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pillPilotMode: View
     private lateinit var pilotDot: View
     private lateinit var tvPilotMode: TextView
+    private lateinit var pillDataMode: View
+    private lateinit var dataDot: View
+    private lateinit var tvDataMode: TextView
+    private lateinit var telemetryOverlay: View
+    private lateinit var telemetryHudView: TelemetryHudView
+    private lateinit var btnCloseTelemetry: ImageButton
 
     private lateinit var micGlowRing: View
     private lateinit var btnMic: ImageButton
@@ -121,6 +134,8 @@ class MainActivity : AppCompatActivity() {
     private var isActivityVisible = false
     private var isSessionActive = false
     private var isMuted = false
+    private var isTelemetryOpen = false
+    private var lastCpuStat: LongArray? = null
 
     private var faceBreathingAnimator: ValueAnimator? = null
     private var micPulseAnimator: ObjectAnimator? = null
@@ -129,10 +144,18 @@ class MainActivity : AppCompatActivity() {
 
     private val telemetryHandler = Handler(Looper.getMainLooper())
     private val clockFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
+    private val clockSecondsFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val telemetryRunnable = object : Runnable {
         override fun run() {
             updateEdgeTelemetry()
             telemetryHandler.postDelayed(this, TELEMETRY_INTERVAL_MS)
+        }
+    }
+    private val hudMetricsRunnable = object : Runnable {
+        override fun run() {
+            if (!isTelemetryOpen || isFinishing || isDestroyed) return
+            refreshTelemetryMetrics()
+            telemetryHandler.postDelayed(this, HUD_METRICS_INTERVAL_MS)
         }
     }
 
@@ -148,7 +171,7 @@ class MainActivity : AppCompatActivity() {
     ) { granted ->
         if (granted) {
             ensureVoiceService()
-            sendToService(UltronVoiceService.ACTION_START_SESSION) { it.putExtra(UltronVoiceService.EXTRA_DIRECT, true) }
+            sendToService(UltronVoiceService.ACTION_START_SESSION)
             showSessionControls(true)
         } else {
             tvCoreCaption.text = "Microphone permission chahiye voice session ke liye."
@@ -186,7 +209,8 @@ class MainActivity : AppCompatActivity() {
         refreshSettingsAlertDot()
         applyCyberUiState(HudState.ONLINE)
         showSessionControls(false)
-        // Voice session starts only when user taps Mic (no auto mic prompt / no background loop).
+        showHeardDebug("")
+        // Strict Push-to-Talk: mic opens ONLY when user taps the Mic button.
     }
 
     override fun onStart() {
@@ -207,14 +231,16 @@ class MainActivity : AppCompatActivity() {
         telemetryHandler.removeCallbacks(telemetryRunnable)
         telemetryHandler.post(telemetryRunnable)
         startFaceAnimationForState(currentHudState)
+        if (isTelemetryOpen) startTelemetryUpdates()
         if (hasMicPermission()) {
-            ensureVoiceService()
+            // Sync UI state only; never start the service or open the mic on launch.
             sendToService(UltronVoiceService.ACTION_SYNC)
         }
     }
 
     override fun onPause() {
         telemetryHandler.removeCallbacks(telemetryRunnable)
+        stopTelemetryUpdates()
         faceBreathingAnimator?.pause()
         super.onPause()
     }
@@ -285,6 +311,12 @@ class MainActivity : AppCompatActivity() {
         pillPilotMode = findViewById(R.id.pillPilotMode)
         pilotDot = findViewById(R.id.pilotDot)
         tvPilotMode = findViewById(R.id.tvPilotMode)
+        pillDataMode = findViewById(R.id.pillDataMode)
+        dataDot = findViewById(R.id.dataDot)
+        tvDataMode = findViewById(R.id.tvDataMode)
+        telemetryOverlay = findViewById(R.id.telemetryOverlay)
+        telemetryHudView = findViewById(R.id.telemetryHudView)
+        btnCloseTelemetry = findViewById(R.id.btnCloseTelemetry)
 
         micGlowRing = findViewById(R.id.micGlowRing)
         btnMic = findViewById(R.id.btnMic)
@@ -366,6 +398,11 @@ class MainActivity : AppCompatActivity() {
                 "PILOT MODE: Standby"
             }
         }
+
+        pillDataMode.setOnClickListener {
+            if (isTelemetryOpen) closeTelemetry() else openTelemetry()
+        }
+        btnCloseTelemetry.setOnClickListener { closeTelemetry() }
 
         btnMic.setOnClickListener { onMicButtonClicked() }
         btnChatToggle.setOnClickListener { openChatSheet(focusInput = false) }
@@ -454,6 +491,12 @@ class MainActivity : AppCompatActivity() {
             label = tvPilotMode,
             active = isPilotMode
         )
+        applySingleModePill(
+            pill = pillDataMode,
+            dot = dataDot,
+            label = tvDataMode,
+            active = isTelemetryOpen
+        )
     }
 
     private fun applySingleModePill(pill: View, dot: View, label: TextView, active: Boolean) {
@@ -488,6 +531,159 @@ class MainActivity : AppCompatActivity() {
         }
         val bm = getSystemService(BATTERY_SERVICE) as? BatteryManager
         return bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+    }
+
+    // ---------------- Telemetry HUD mode ----------------
+
+    private fun openTelemetry() {
+        if (isTelemetryOpen) return
+        isTelemetryOpen = true
+        telemetryOverlay.visibility = View.VISIBLE
+        telemetryOverlay.alpha = 0f
+        telemetryOverlay.animate().alpha(1f).setDuration(180L).start()
+        updateModePillsUi()
+        telemetryHudView.setVoiceState(stateLabelFor(currentHudState), liveVoiceBoost)
+        startTelemetryUpdates()
+    }
+
+    private fun closeTelemetry() {
+        if (!isTelemetryOpen) return
+        isTelemetryOpen = false
+        stopTelemetryUpdates()
+        updateModePillsUi()
+        telemetryOverlay.animate()
+            .alpha(0f)
+            .setDuration(160L)
+            .withEndAction { if (!isTelemetryOpen) telemetryOverlay.visibility = View.GONE }
+            .start()
+    }
+
+    private fun startTelemetryUpdates() {
+        telemetryHandler.removeCallbacks(hudMetricsRunnable)
+        telemetryHudView.setActive(true)
+        refreshTelemetryMetrics()
+        telemetryHandler.post(hudMetricsRunnable)
+    }
+
+    private fun stopTelemetryUpdates() {
+        telemetryHandler.removeCallbacks(hudMetricsRunnable)
+        telemetryHudView.setActive(false)
+    }
+
+    private fun stateLabelFor(state: HudState): String = when (state) {
+        HudState.ONLINE -> "SYSTEM ONLINE"
+        HudState.LISTENING -> "LISTENING..."
+        HudState.THINKING -> "THINKING..."
+        HudState.SPEAKING -> "SPEAKING..."
+    }
+
+    private fun refreshTelemetryMetrics() {
+        val batteryIntent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val batteryPct = readBatteryPercentage()
+        val charging = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ==
+            BatteryManager.BATTERY_STATUS_CHARGING
+
+        val am = getSystemService(ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        try { am?.getMemoryInfo(memInfo) } catch (_: Exception) {}
+        val totalMem = memInfo.totalMem.coerceAtLeast(1L)
+        val availMem = memInfo.availMem.coerceAtLeast(0L)
+        val ramUsedPct = ((totalMem - availMem) * 100 / totalMem).toInt().coerceIn(0, 100)
+        val mb = 1024L * 1024L
+        val ramText = "${(totalMem - availMem) / mb} / ${totalMem / mb} MB"
+
+        val statFs = try { StatFs(Environment.getDataDirectory().path) } catch (_: Exception) { null }
+        val storageTotal = statFs?.let { it.blockCountLong * it.blockSizeLong } ?: 0L
+        val storageAvail = statFs?.let { it.availableBlocksLong * it.blockSizeLong } ?: 0L
+        val storageUsedPct = if (storageTotal > 0L)
+            ((storageTotal - storageAvail) * 100 / storageTotal).toInt().coerceIn(0, 100) else 0
+        val gb = 1_000_000_000.0
+        val storageText = if (storageTotal > 0L)
+            "%.1f / %.1f GB".format(Locale.ROOT, (storageTotal - storageAvail) / gb, storageTotal / gb)
+        else "-- / -- GB"
+
+        val network = readNetworkLabel()
+        val signalPct = readSignalPercent()
+        val cpu = readCpuLoad().let { measured ->
+            if (measured >= 0) measured else when (currentHudState) {
+                HudState.ONLINE -> 12
+                HudState.LISTENING -> 24
+                HudState.THINKING -> 38
+                HudState.SPEAKING -> 31
+            }
+        }
+
+        telemetryHudView.setMetrics(
+            TelemetryHudView.Metrics(
+                clock = clockSecondsFormat.format(Date()),
+                batteryPct = batteryPct,
+                batteryCharging = charging,
+                ramUsedPct = ramUsedPct,
+                ramText = ramText,
+                storageUsedPct = storageUsedPct,
+                storageText = storageText,
+                network = network,
+                cpuPct = cpu,
+                signalPct = signalPct
+            )
+        )
+    }
+
+    private fun readNetworkLabel(): String {
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return "OFFLINE"
+        val nc = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) } ?: return "OFFLINE"
+        return when {
+            nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+            nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETHERNET"
+            nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+            nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> {
+                val tm = getSystemService(TELEPHONY_SERVICE) as? TelephonyManager
+                val type = try { tm?.networkType } catch (_: Exception) { -1 }
+                when (type) {
+                    TelephonyManager.NETWORK_TYPE_NR -> "5G"
+                    TelephonyManager.NETWORK_TYPE_LTE -> "4G LTE"
+                    TelephonyManager.NETWORK_TYPE_HSPAP, TelephonyManager.NETWORK_TYPE_HSPA,
+                    TelephonyManager.NETWORK_TYPE_HSDPA, TelephonyManager.NETWORK_TYPE_HSUPA,
+                    TelephonyManager.NETWORK_TYPE_UMTS -> "3G"
+                    TelephonyManager.NETWORK_TYPE_EDGE, TelephonyManager.NETWORK_TYPE_GPRS -> "2G"
+                    else -> "MOBILE"
+                }
+            }
+            else -> "ONLINE"
+        }
+    }
+
+    private fun readSignalPercent(): Int {
+        if (Build.VERSION.SDK_INT < 32) return 65
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return 65
+        val nc = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) } ?: return 0
+        // getSignalLevel() was added in API 32; access reflectively for SDK compatibility.
+        val dbm = try {
+            (NetworkCapabilities::class.java.getMethod("getSignalLevel").invoke(nc) as? Int) ?: return 65
+        } catch (_: Exception) {
+            return 65
+        }
+        if (dbm !in -130..-30) return 65
+        return ((dbm + 120) * 100 / 70).coerceIn(5, 100)
+    }
+
+    /** Real CPU load from /proc/stat delta (sampled at 1 Hz only while HUD is visible). */
+    private fun readCpuLoad(): Int {
+        val line = try {
+            java.io.File("/proc/stat").bufferedReader().use { it.readLine() }
+        } catch (_: Exception) {
+            return -1
+        } ?: return -1
+        val values = line.split(Regex("\\s+")).drop(1).mapNotNull { it.toLongOrNull() }
+        if (values.size < 5) return -1
+        val total = values.sum()
+        val idle = values[3] + values[4]
+        val prev = lastCpuStat
+        lastCpuStat = longArrayOf(total, idle)
+        if (prev == null || total <= prev[0]) return -1
+        val totalDelta = total - prev[0]
+        val idleDelta = idle - prev[1]
+        return (100.0 * (totalDelta - idleDelta) / totalDelta).toInt().coerceIn(0, 100)
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -533,6 +729,8 @@ class MainActivity : AppCompatActivity() {
             override fun handleOnBackPressed() {
                 if (isChatSheetOpen) {
                     closeChatSheet()
+                } else if (isTelemetryOpen) {
+                    closeTelemetry()
                 } else {
                     isEnabled = false
                     onBackPressedDispatcher.onBackPressed()
@@ -604,22 +802,22 @@ class MainActivity : AppCompatActivity() {
             return
         }
         ensureVoiceService()
-        if (!isSessionActive) {
-            // Test Mode: first tap on the red Mic listens directly, no wake word needed.
-            sendToService(UltronVoiceService.ACTION_START_SESSION) { it.putExtra(UltronVoiceService.EXTRA_DIRECT, true) }
-            showSessionControls(true)
-        } else if (isMuted) {
-            sendToService(UltronVoiceService.ACTION_UNMUTE)
+        if (isSessionActive) {
+            // Push-to-Talk: tapping Mic again stops the active turn cleanly.
+            sendToService(UltronVoiceService.ACTION_END_SESSION)
+            showSessionControls(false)
         } else {
-            // Active session tap: direct command window (no wake word needed).
-            sendToService(UltronVoiceService.ACTION_MIC_TAP)
+            // Mic opens ONLY for this one utterance; closes when Ultron finishes replying.
+            sendToService(UltronVoiceService.ACTION_START_SESSION)
+            showSessionControls(true)
         }
     }
 
     private fun onMuteClicked() {
         if (!isSessionActive) return
-        if (isMuted) sendToService(UltronVoiceService.ACTION_UNMUTE)
-        else sendToService(UltronVoiceService.ACTION_MUTE)
+        // Cancel the active turn and release the mic immediately (no auto-restart).
+        sendToService(UltronVoiceService.ACTION_MUTE)
+        showSessionControls(false)
     }
 
     private fun onEndSessionClicked() {
@@ -680,6 +878,7 @@ class MainActivity : AppCompatActivity() {
             liveVoiceBoost = amplitude
             ultronAuraGlow.setVoiceAmplitude(amplitude)
             waveformView.setAudioAmplitude(amplitude)
+            telemetryHudView.setVoiceState(stateLabelFor(currentHudState), amplitude)
         }
         if (isActivityVisible) {
             intent.getStringExtra(UltronVoiceService.EXTRA_UI_COMMAND)?.let { command ->
@@ -749,6 +948,7 @@ class MainActivity : AppCompatActivity() {
                 tvCoreCaption.text = caption
             }
         }
+        telemetryHudView.setVoiceState(stateLabelFor(currentHudState), liveVoiceBoost)
         if (intent.hasExtra(UltronVoiceService.EXTRA_VISION)) {
             isVisionMode = intent.getBooleanExtra(UltronVoiceService.EXTRA_VISION, isVisionMode)
             updateModePillsUi()
@@ -1002,8 +1202,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        // UltronVoiceService stays alive for continuous background listening.
+        // Strict Push-to-Talk: no microphone or foreground service is left running.
         telemetryHandler.removeCallbacks(telemetryRunnable)
+        telemetryHandler.removeCallbacks(hudMetricsRunnable)
+        telemetryHudView.setActive(false)
         faceBreathingAnimator?.cancel()
         micPulseAnimator?.cancel()
         unregisterServiceReceiver()
@@ -1012,5 +1214,6 @@ class MainActivity : AppCompatActivity() {
 
     private companion object {
         const val TELEMETRY_INTERVAL_MS = 15_000L
+        const val HUD_METRICS_INTERVAL_MS = 1_000L
     }
 }

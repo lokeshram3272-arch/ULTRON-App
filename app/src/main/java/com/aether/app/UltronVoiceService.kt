@@ -228,7 +228,7 @@ class UltronVoiceService : Service() {
             .setCategory(Notification.CATEGORY_SERVICE)
             .setPriority(Notification.PRIORITY_LOW)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
-            .setSilent(true)
+            .setSound(null)
             .build()
     }
 

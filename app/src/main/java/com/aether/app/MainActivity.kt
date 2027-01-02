@@ -112,6 +112,7 @@ class MainActivity : AppCompatActivity() {
     private var isPilotMode = false
     private var currentHudState = HudState.ONLINE
     private var serviceReceiverRegistered = false
+    private var isActivityVisible = false
 
     private var faceBreathingAnimator: ValueAnimator? = null
     private var micPulseAnimator: ObjectAnimator? = null
@@ -179,11 +180,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        isActivityVisible = true
         registerServiceReceiver()
         sendToService(UltronVoiceService.ACTION_SYNC)
     }
 
     override fun onStop() {
+        isActivityVisible = false
         unregisterServiceReceiver()
         super.onStop()
     }
@@ -598,15 +601,17 @@ class MainActivity : AppCompatActivity() {
             ultronAuraGlow.setVoiceAmplitude(amplitude)
             waveformView.setAudioAmplitude(amplitude)
         }
-        intent.getStringExtra(UltronVoiceService.EXTRA_UI_COMMAND)?.let { command ->
-            when (command) {
-                UltronVoiceService.UI_OPEN_CHAT -> {
-                    openChatSheet(focusInput = false)
-                    tvCoreCaption.text = "Chat box open kar diya."
-                }
-                UltronVoiceService.UI_CLOSE_CHAT -> {
-                    closeChatSheet()
-                    tvCoreCaption.text = "Chat box band kar diya."
+        if (isActivityVisible) {
+            intent.getStringExtra(UltronVoiceService.EXTRA_UI_COMMAND)?.let { command ->
+                when (command) {
+                    UltronVoiceService.UI_OPEN_CHAT -> {
+                        openChatSheet(focusInput = false)
+                        tvCoreCaption.text = "Chat box open kar diya."
+                    }
+                    UltronVoiceService.UI_CLOSE_CHAT -> {
+                        closeChatSheet()
+                        tvCoreCaption.text = "Chat box band kar diya."
+                    }
                 }
             }
         }
@@ -626,7 +631,7 @@ class MainActivity : AppCompatActivity() {
             )
             appendChatMessage(ChatMessage.Sender.ERROR, text, openSettings)
             tvCoreCaption.text = text.lineSequence().firstOrNull().orEmpty()
-            if (openSettings && !isChatSheetOpen) showSettingsDialog()
+            if (openSettings && isActivityVisible && !isChatSheetOpen) showSettingsDialog()
         }
         intent.getStringExtra(UltronVoiceService.EXTRA_CHAT_SNAPSHOT)?.let { snapshot ->
             applyChatSnapshot(snapshot)

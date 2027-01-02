@@ -12,8 +12,8 @@ import android.util.AttributeSet
 import android.view.View
 
 /**
- * Soft dark radial and bottom-edge vignette that melts portrait borders seamlessly
- * into the pure #000000 / #050507 AMOLED background with zero harsh square edges.
+ * Soft radial black vignette + four directional edge fades that completely melt
+ * the ultron.png portrait's square borders into the pure #000000 AMOLED canvas.
  */
 class UltronVignetteView @JvmOverloads constructor(
     context: Context,
@@ -22,8 +22,10 @@ class UltronVignetteView @JvmOverloads constructor(
 ) : View(context, attrs, defStyleAttr) {
 
     private val radialPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val bottomFadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val topFadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val bottomFadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val leftFadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rightFadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val radialMatrix = Matrix()
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -32,12 +34,15 @@ class UltronVignetteView @JvmOverloads constructor(
 
         val wf = w.toFloat()
         val hf = h.toFloat()
-        val cx = wf * 0.5f
-        val cy = hf * 0.44f
-        val rx = wf * 0.50f
-        val ry = hf * 0.50f
+        val black = Color.rgb(0, 0, 0)
 
-        val bg = Color.rgb(0, 0, 0)
+        // Elliptical radial falloff centered slightly above middle; reaches solid
+        // black well before the bitmap boundary so no faint square edge survives.
+        val cx = wf * 0.50f
+        val cy = hf * 0.45f
+        val rx = wf * 0.56f
+        val ry = hf * 0.54f
+
         val gradient = RadialGradient(
             cx,
             cy,
@@ -45,33 +50,43 @@ class UltronVignetteView @JvmOverloads constructor(
             intArrayOf(
                 Color.TRANSPARENT,
                 Color.TRANSPARENT,
-                Color.argb(145, 0, 0, 0),
-                Color.argb(242, 0, 0, 0),
-                bg
+                Color.argb(45, 0, 0, 0),
+                Color.argb(140, 0, 0, 0),
+                Color.argb(235, 0, 0, 0),
+                Color.argb(253, 0, 0, 0),
+                black
             ),
-            floatArrayOf(0f, 0.54f, 0.78f, 0.93f, 1f),
+            floatArrayOf(0f, 0.40f, 0.58f, 0.72f, 0.84f, 0.92f, 0.98f),
             Shader.TileMode.CLAMP
         )
         radialMatrix.setScale(1f, ry / rx, cx, cy)
         gradient.setLocalMatrix(radialMatrix)
         radialPaint.shader = gradient
 
+        topFadePaint.shader = LinearGradient(
+            0f, 0f, 0f, hf * 0.16f,
+            intArrayOf(black, Color.argb(120, 0, 0, 0), Color.TRANSPARENT),
+            floatArrayOf(0f, 0.42f, 1f),
+            Shader.TileMode.CLAMP
+        )
+
         bottomFadePaint.shader = LinearGradient(
-            0f,
-            hf * 0.74f,
-            0f,
-            hf,
-            intArrayOf(Color.TRANSPARENT, Color.argb(190, 0, 0, 0), bg),
+            0f, hf * 0.70f, 0f, hf,
+            intArrayOf(Color.TRANSPARENT, Color.argb(150, 0, 0, 0), black),
             floatArrayOf(0f, 0.58f, 1f),
             Shader.TileMode.CLAMP
         )
 
-        topFadePaint.shader = LinearGradient(
-            0f,
-            0f,
-            0f,
-            hf * 0.14f,
-            intArrayOf(bg, Color.TRANSPARENT),
+        leftFadePaint.shader = LinearGradient(
+            0f, 0f, wf * 0.15f, 0f,
+            intArrayOf(black, Color.TRANSPARENT),
+            null,
+            Shader.TileMode.CLAMP
+        )
+
+        rightFadePaint.shader = LinearGradient(
+            wf * 0.85f, 0f, wf, 0f,
+            intArrayOf(Color.TRANSPARENT, black),
             null,
             Shader.TileMode.CLAMP
         )
@@ -86,5 +101,7 @@ class UltronVignetteView @JvmOverloads constructor(
         canvas.drawRect(0f, 0f, w, h, radialPaint)
         canvas.drawRect(0f, 0f, w, h, topFadePaint)
         canvas.drawRect(0f, 0f, w, h, bottomFadePaint)
+        canvas.drawRect(0f, 0f, w, h, leftFadePaint)
+        canvas.drawRect(0f, 0f, w, h, rightFadePaint)
     }
 }

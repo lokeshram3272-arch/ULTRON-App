@@ -45,4 +45,10 @@
     <string name="settings_clear">CLEAR</string>
     <string name="settings_cancel">CANCEL</string>
     <string name="settings_status_line">Gemini: %1$s  •  ElevenLabs: %2$s</string>
+
+    <string name="voice_channel_name">Ultron Core Voice</string>
+    <string name="voice_channel_desc">Continuous silent background listening for Ultron</string>
+    <string name="voice_notification_title">Ultron Core Active // Listening</string>
+    <string name="voice_notification_text">Say \"Ultron\", \"Loki\" or \"Aether\"</string>
+    <string name="missing_gemini_key">Gemini API key abhi set nahi hai.\nTop-right Settings icon par tap karke apni API key save karo.</string>
 </resources>

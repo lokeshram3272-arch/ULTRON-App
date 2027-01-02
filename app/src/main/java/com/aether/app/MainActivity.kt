@@ -5,18 +5,18 @@ import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Dialog
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -39,7 +39,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import okhttp3.Call
+import org.json.JSONArray
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -103,12 +103,7 @@ class MainActivity : AppCompatActivity() {
 
     private val chatAdapter = ChatAdapter { showSettingsDialog() }
     private val messages = mutableListOf<ChatMessage>()
-    private val conversationHistory = mutableListOf<ConversationTurn>()
 
-    private lateinit var ttsManager: AetherTtsManager
-    private var speechRecognizer: SpeechRecognizer? = null
-
-    private var activeCall: Call? = null
     private var loadingMessageId: Long? = null
     private var isRequestInFlight = false
     private var isListening = false
@@ -116,7 +111,7 @@ class MainActivity : AppCompatActivity() {
     private var isVisionMode = false
     private var isPilotMode = false
     private var currentHudState = HudState.ONLINE
-    private var requestGeneration = 0L
+    private var serviceReceiverRegistered = false
 
     private var faceBreathingAnimator: ValueAnimator? = null
     private var micPulseAnimator: ObjectAnimator? = null
@@ -132,15 +127,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val serviceReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != UltronVoiceService.ACTION_STATE || isFinishing || isDestroyed) return
+            handleServiceBroadcast(intent)
+        }
+    }
+
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            startVoiceListening()
+            ensureVoiceService()
+            sendToService(UltronVoiceService.ACTION_MIC_TAP)
         } else {
-            tvCoreCaption.text = "Microphone permission chahiye voice mode ke liye."
+            tvCoreCaption.text = "Microphone permission chahiye continuous listening ke liye."
         }
     }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* Foreground service works either way; user may enable notifications later. */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -158,8 +165,6 @@ class MainActivity : AppCompatActivity() {
             defaultVoiceId = DEFAULT_VOICE_ID
         )
 
-        ttsManager = AetherTtsManager(this)
-
         bindViews()
         applyWindowInsets()
         setupRecyclerView()
@@ -169,6 +174,18 @@ class MainActivity : AppCompatActivity() {
         updateModePillsUi()
         refreshSettingsAlertDot()
         applyCyberUiState(HudState.ONLINE)
+        ensureVoiceService()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        registerServiceReceiver()
+        sendToService(UltronVoiceService.ACTION_SYNC)
+    }
+
+    override fun onStop() {
+        unregisterServiceReceiver()
+        super.onStop()
     }
 
     override fun onResume() {
@@ -176,12 +193,63 @@ class MainActivity : AppCompatActivity() {
         telemetryHandler.removeCallbacks(telemetryRunnable)
         telemetryHandler.post(telemetryRunnable)
         startFaceAnimationForState(currentHudState)
+        if (hasMicPermission()) {
+            ensureVoiceService()
+            sendToService(UltronVoiceService.ACTION_SYNC)
+        }
     }
 
     override fun onPause() {
         telemetryHandler.removeCallbacks(telemetryRunnable)
         faceBreathingAnimator?.pause()
         super.onPause()
+    }
+
+    private fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun syncModesToService() {
+        sendToService(UltronVoiceService.ACTION_SET_MODES) { intent ->
+            intent.putExtra(UltronVoiceService.EXTRA_VISION, isVisionMode)
+                .putExtra(UltronVoiceService.EXTRA_PILOT, isPilotMode)
+        }
+    }
+
+    private fun ensureVoiceService() {
+        if (!hasMicPermission()) {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        UltronVoiceService.start(this)
+    }
+
+    private fun sendToService(action: String, builder: (Intent) -> Unit = {}) {
+        if (!hasMicPermission()) return
+        UltronVoiceService.sendAction(this, action, builder)
+    }
+
+    private fun registerServiceReceiver() {
+        if (serviceReceiverRegistered) return
+        ContextCompat.registerReceiver(
+            this,
+            serviceReceiver,
+            IntentFilter(UltronVoiceService.ACTION_STATE),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        serviceReceiverRegistered = true
+    }
+
+    private fun unregisterServiceReceiver() {
+        if (!serviceReceiverRegistered) return
+        unregisterReceiver(serviceReceiver)
+        serviceReceiverRegistered = false
     }
 
     private fun bindViews() {
@@ -255,18 +323,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupListeners() {
-        ivUltronFace.setOnClickListener {
-            if (isListening) {
-                stopVoiceListening()
-            } else if (!isRequestInFlight) {
-                ttsManager.stop()
-                applyCyberUiState(HudState.ONLINE)
-            }
-        }
+        ivUltronFace.setOnClickListener { onMicButtonClicked() }
 
         pillVisionMode.setOnClickListener {
             isVisionMode = !isVisionMode
             updateModePillsUi()
+            syncModesToService()
             tvCoreCaption.text = if (isVisionMode) {
                 "VISION MODE: Active"
             } else {
@@ -277,6 +339,7 @@ class MainActivity : AppCompatActivity() {
         pillPilotMode.setOnClickListener {
             isPilotMode = !isPilotMode
             updateModePillsUi()
+            syncModesToService()
             tvCoreCaption.text = if (isPilotMode) {
                 "PILOT MODE: Co-Pilot Ready"
             } else {
@@ -298,7 +361,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnSend.setOnClickListener {
-            sendPrompt(etMessage.text?.toString().orEmpty(), clearInput = true, speakReply = true)
+            sendPrompt(etMessage.text?.toString().orEmpty(), clearInput = true)
         }
 
         etMessage.setOnEditorActionListener { _, actionId, event ->
@@ -307,7 +370,7 @@ class MainActivity : AppCompatActivity() {
                 event.action == KeyEvent.ACTION_DOWN &&
                 !event.isShiftPressed
             if (isSendAction || isEnterKey) {
-                sendPrompt(etMessage.text?.toString().orEmpty(), clearInput = true, speakReply = true)
+                sendPrompt(etMessage.text?.toString().orEmpty(), clearInput = true)
                 true
             } else {
                 false
@@ -512,193 +575,151 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onMicButtonClicked() {
-        if (isListening) {
-            stopVoiceListening()
-            return
-        }
-        if (isRequestInFlight) {
-            Toast.makeText(this, "Ultron soch raha hai...", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        ttsManager.stop()
-
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            == PackageManager.PERMISSION_GRANTED
-        ) {
-            startVoiceListening()
-        } else {
+        if (!hasMicPermission()) {
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        }
-    }
-
-    private fun startVoiceListening() {
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            tvCoreCaption.text = "Is device par Speech Recognition service available nahi hai."
-            openChatSheet(focusInput = true)
             return
         }
+        ensureVoiceService()
+        sendToService(UltronVoiceService.ACTION_MIC_TAP)
+    }
 
-        ensureSpeechRecognizer()
-        val recognizer = speechRecognizer ?: return
-
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "en-IN")
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+    private fun handleServiceBroadcast(intent: Intent) {
+        intent.getStringExtra(UltronVoiceService.EXTRA_PARTIAL)?.let { partial ->
+            if (partial.isNotBlank()) {
+                tvCoreCaption.text = "\"$partial\""
+            }
         }
-
-        isListening = true
-        applyCyberUiState(HudState.LISTENING)
-        tvCoreCaption.text = getString(R.string.core_hint_listening)
-
-        try {
-            recognizer.startListening(intent)
-        } catch (e: Exception) {
-            isListening = false
-            applyCyberUiState(HudState.ONLINE)
-            tvCoreCaption.text = "Mic start nahi ho saka: ${e.localizedMessage ?: "Error"}"
+        intent.getStringExtra(UltronVoiceService.EXTRA_TRANSCRIPT)?.let { spoken ->
+            if (spoken.isNotBlank()) tvCoreCaption.text = "\"$spoken\""
+        }
+        if (intent.hasExtra(UltronVoiceService.EXTRA_AMPLITUDE)) {
+            val amplitude = intent.getFloatExtra(UltronVoiceService.EXTRA_AMPLITUDE, 0f)
+            liveVoiceBoost = amplitude
+            ultronAuraGlow.setVoiceAmplitude(amplitude)
+            waveformView.setAudioAmplitude(amplitude)
+        }
+        intent.getStringExtra(UltronVoiceService.EXTRA_UI_COMMAND)?.let { command ->
+            when (command) {
+                UltronVoiceService.UI_OPEN_CHAT -> {
+                    openChatSheet(focusInput = false)
+                    tvCoreCaption.text = "Chat box open kar diya."
+                }
+                UltronVoiceService.UI_CLOSE_CHAT -> {
+                    closeChatSheet()
+                    tvCoreCaption.text = "Chat box band kar diya."
+                }
+            }
+        }
+        intent.getStringExtra(UltronVoiceService.EXTRA_USER_MESSAGE)?.let { text ->
+            appendChatMessage(ChatMessage.Sender.USER, text)
+        }
+        intent.getStringExtra(UltronVoiceService.EXTRA_BOT_REPLY)?.let { text ->
+            removeLoadingIndicator()
+            appendChatMessage(ChatMessage.Sender.BOT, text)
+            tvCoreCaption.text = text
+        }
+        intent.getStringExtra(UltronVoiceService.EXTRA_ERROR)?.let { text ->
+            removeLoadingIndicator()
+            val openSettings = intent.getBooleanExtra(
+                UltronVoiceService.EXTRA_OPEN_SETTINGS,
+                false
+            )
+            appendChatMessage(ChatMessage.Sender.ERROR, text, openSettings)
+            tvCoreCaption.text = text.lineSequence().firstOrNull().orEmpty()
+            if (openSettings && !isChatSheetOpen) showSettingsDialog()
+        }
+        intent.getStringExtra(UltronVoiceService.EXTRA_CHAT_SNAPSHOT)?.let { snapshot ->
+            applyChatSnapshot(snapshot)
+        }
+        if (intent.hasExtra(UltronVoiceService.EXTRA_STATE)) {
+            val state = intent.getStringExtra(UltronVoiceService.EXTRA_STATE).orEmpty()
+            when (state) {
+                UltronVoiceService.STATE_LISTENING -> {
+                    isListening = true
+                    applyCyberUiState(HudState.LISTENING)
+                }
+                UltronVoiceService.STATE_THINKING -> {
+                    isListening = false
+                    setThinkingState(true)
+                    showLoadingIndicator()
+                }
+                UltronVoiceService.STATE_SPEAKING -> {
+                    isListening = false
+                    setThinkingState(false)
+                    removeLoadingIndicator()
+                    applyCyberUiState(HudState.SPEAKING)
+                }
+                UltronVoiceService.STATE_ONLINE -> {
+                    isListening = false
+                    setThinkingState(false)
+                    removeLoadingIndicator()
+                    applyCyberUiState(HudState.ONLINE)
+                }
+            }
+        }
+        intent.getStringExtra(UltronVoiceService.EXTRA_CAPTION)?.let { caption ->
+            if (caption.isNotBlank() && currentHudState != HudState.THINKING) {
+                tvCoreCaption.text = caption
+            }
+        }
+        if (intent.hasExtra(UltronVoiceService.EXTRA_VISION)) {
+            isVisionMode = intent.getBooleanExtra(UltronVoiceService.EXTRA_VISION, isVisionMode)
+            updateModePillsUi()
+        }
+        if (intent.hasExtra(UltronVoiceService.EXTRA_PILOT)) {
+            isPilotMode = intent.getBooleanExtra(UltronVoiceService.EXTRA_PILOT, isPilotMode)
+            updateModePillsUi()
         }
     }
 
-    private fun stopVoiceListening() {
-        isListening = false
-        liveVoiceBoost = 0f
+    private fun appendChatMessage(
+        sender: ChatMessage.Sender,
+        text: String,
+        openSettings: Boolean = false
+    ) {
+        messages.add(
+            ChatMessage(
+                id = ChatMessage.nextId(),
+                sender = sender,
+                text = text,
+                actionOpenSettings = openSettings
+            )
+        )
+        submitChatList(scrollToBottom = isChatSheetOpen)
+    }
+
+    private fun applyChatSnapshot(snapshot: String) {
+        messages.clear()
+        loadingMessageId = null
         try {
-            speechRecognizer?.stopListening()
+            val array = JSONArray(snapshot)
+            for (i in 0 until array.length()) {
+                val item = array.getJSONObject(i)
+                val sender = when (item.optString("sender")) {
+                    "USER" -> ChatMessage.Sender.USER
+                    "BOT" -> ChatMessage.Sender.BOT
+                    "ERROR" -> ChatMessage.Sender.ERROR
+                    else -> continue
+                }
+                messages.add(
+                    ChatMessage(
+                        id = ChatMessage.nextId(),
+                        sender = sender,
+                        text = item.optString("text"),
+                        actionOpenSettings = item.optBoolean("open_settings", false)
+                    )
+                )
+            }
         } catch (_: Exception) {
         }
-        if (!isRequestInFlight) {
-            applyCyberUiState(HudState.ONLINE)
-            tvCoreCaption.text = getString(R.string.core_hint_idle)
-        }
-    }
-
-    private fun ensureSpeechRecognizer() {
-        if (speechRecognizer != null) return
-        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-            setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    if (isListening) {
-                        applyCyberUiState(HudState.LISTENING)
-                    }
-                }
-
-                override fun onBeginningOfSpeech() = Unit
-
-                override fun onRmsChanged(rmsdB: Float) {
-                    if (isListening) {
-                        val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
-                        liveVoiceBoost = normalized
-                        ultronAuraGlow.setVoiceAmplitude(normalized)
-                        waveformView.setAudioAmplitude(normalized)
-                    }
-                }
-
-                override fun onBufferReceived(buffer: ByteArray?) = Unit
-
-                override fun onEndOfSpeech() {
-                    liveVoiceBoost = 0f
-                    ultronAuraGlow.setVoiceAmplitude(0f)
-                    waveformView.setAudioAmplitude(0f)
-                }
-
-                override fun onError(error: Int) {
-                    isListening = false
-                    liveVoiceBoost = 0f
-                    ultronAuraGlow.setVoiceAmplitude(0f)
-                    waveformView.setAudioAmplitude(0f)
-                    if (!isRequestInFlight) {
-                        applyCyberUiState(HudState.ONLINE)
-                        tvCoreCaption.text = when (error) {
-                            SpeechRecognizer.ERROR_NO_MATCH,
-                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
-                                "Kuch sunai nahi diya — dubara Mic tap karo."
-                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-                                "Microphone permission required hai."
-                            SpeechRecognizer.ERROR_NETWORK,
-                            SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                                "Speech recognition network error. Phir try karo."
-                            else -> getString(R.string.core_hint_idle)
-                        }
-                    }
-                }
-
-                override fun onResults(results: Bundle?) {
-                    isListening = false
-                    liveVoiceBoost = 0f
-                    ultronAuraGlow.setVoiceAmplitude(0f)
-                    waveformView.setAudioAmplitude(0f)
-                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val spoken = matches?.firstOrNull()?.trim().orEmpty()
-                    if (spoken.isBlank()) {
-                        applyCyberUiState(HudState.ONLINE)
-                        tvCoreCaption.text = getString(R.string.core_hint_idle)
-                        return
-                    }
-                    handleVoiceTranscript(spoken)
-                }
-
-                override fun onPartialResults(partialResults: Bundle?) {
-                    val partial = partialResults
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
-                        ?.trim()
-                        .orEmpty()
-                    if (partial.isNotBlank() && isListening) {
-                        tvCoreCaption.text = "\"$partial\""
-                    }
-                }
-
-                override fun onEvent(eventType: Int, params: Bundle?) = Unit
-            })
-        }
-    }
-
-    private fun handleVoiceTranscript(spokenText: String) {
-        val normalized = spokenText.lowercase(Locale.ROOT).replace(Regex("\\s+"), " ").trim()
-
-        if (isOpenChatVoiceCommand(normalized)) {
-            openChatSheet(focusInput = false)
-            applyCyberUiState(HudState.ONLINE)
-            tvCoreCaption.text = "Chat box open kar diya."
-            return
-        }
-
-        if (isCloseChatVoiceCommand(normalized)) {
-            closeChatSheet()
-            applyCyberUiState(HudState.ONLINE)
-            tvCoreCaption.text = "Chat box band kar diya."
-            return
-        }
-
-        tvCoreCaption.text = "\"$spokenText\""
-        sendPrompt(spokenText, clearInput = false, speakReply = true)
-    }
-
-    private fun isOpenChatVoiceCommand(normalized: String): Boolean {
-        return normalized.contains("chat box open karo") ||
-            normalized.contains("chat kholo") ||
-            normalized.contains("open chat") ||
-            normalized.contains("chat box kholo")
-    }
-
-    private fun isCloseChatVoiceCommand(normalized: String): Boolean {
-        return normalized.contains("chat band karo") ||
-            normalized.contains("close chat") ||
-            normalized.contains("chat close karo")
+        chatAdapter.resetAnimations()
+        submitChatList(scrollToBottom = isChatSheetOpen)
     }
 
     private fun resetConversation() {
-        requestGeneration++
-        activeCall?.cancel()
-        activeCall = null
+        sendToService(UltronVoiceService.ACTION_CLEAR_HISTORY)
         loadingMessageId = null
-        ttsManager.stop()
         messages.clear()
-        conversationHistory.clear()
         chatAdapter.resetAnimations()
         chatAdapter.submitList(emptyList())
         updateEmptyHintVisibility()
@@ -706,136 +727,35 @@ class MainActivity : AppCompatActivity() {
         tvCoreCaption.text = getString(R.string.core_hint_idle)
     }
 
-    private fun sendPrompt(rawPrompt: String, clearInput: Boolean, speakReply: Boolean) {
-        if (isRequestInFlight) return
-
+    private fun sendPrompt(rawPrompt: String, clearInput: Boolean) {
         val prompt = rawPrompt.trim()
-        if (prompt.isEmpty()) return
+        if (prompt.isEmpty() || isRequestInFlight) return
 
         if (clearInput) {
             etMessage.setText("")
+            hideKeyboard()
         }
 
-        ttsManager.stop()
-        messages.add(
-            ChatMessage(
-                id = ChatMessage.nextId(),
-                sender = ChatMessage.Sender.USER,
-                text = prompt
-            )
-        )
-        updateEmptyHintVisibility()
-
-        val geminiKey = AetherPrefs.getGeminiKey(this)
-        if (geminiKey.isBlank()) {
-            val missingMsg =
-                "Gemini API key abhi saved nahi hai.\nSettings icon par tap karke apni API key save karo."
-            messages.add(
-                ChatMessage(
-                    id = ChatMessage.nextId(),
-                    sender = ChatMessage.Sender.ERROR,
-                    text = missingMsg,
-                    actionOpenSettings = true
-                )
-            )
-            submitChatList(scrollToBottom = isChatSheetOpen)
-            tvCoreCaption.text = "Settings me Gemini API key add karo."
-            if (!isChatSheetOpen) {
-                showSettingsDialog()
-            }
-            return
+        ensureVoiceService()
+        sendToService(UltronVoiceService.ACTION_PROMPT) { intent ->
+            intent.putExtra(UltronVoiceService.EXTRA_TEXT, prompt)
+                .putExtra(UltronVoiceService.EXTRA_VISION, isVisionMode)
+                .putExtra(UltronVoiceService.EXTRA_PILOT, isPilotMode)
         }
+    }
 
-        val thinkingId = ChatMessage.nextId()
-        loadingMessageId = thinkingId
+    private fun showLoadingIndicator() {
+        if (loadingMessageId != null) return
+        val loadingId = ChatMessage.nextId()
+        loadingMessageId = loadingId
         messages.add(
             ChatMessage(
-                id = thinkingId,
+                id = loadingId,
                 sender = ChatMessage.Sender.LOADING,
                 text = getString(R.string.thinking_text)
             )
         )
-
-        val currentGeneration = ++requestGeneration
-        setThinkingState(true)
         submitChatList(scrollToBottom = isChatSheetOpen)
-
-        GeminiClient.sendMessage(
-            context = applicationContext,
-            apiKey = geminiKey,
-            history = conversationHistory,
-            userMessage = prompt,
-            visionModeActive = isVisionMode,
-            pilotModeActive = isPilotMode,
-            onCallCreated = { call ->
-                if (currentGeneration == requestGeneration && !isFinishing && !isDestroyed) {
-                    activeCall = call
-                } else {
-                    call.cancel()
-                }
-            },
-            onSuccess = { reply ->
-                if (currentGeneration != requestGeneration || isFinishing || isDestroyed) return@sendMessage
-                activeCall = null
-                removeLoadingIndicator()
-                setThinkingState(false)
-
-                conversationHistory.add(ConversationTurn(role = "user", text = prompt))
-                conversationHistory.add(ConversationTurn(role = "model", text = reply))
-                trimHistoryIfNeeded()
-
-                messages.add(
-                    ChatMessage(
-                        id = ChatMessage.nextId(),
-                        sender = ChatMessage.Sender.BOT,
-                        text = reply
-                    )
-                )
-                submitChatList(scrollToBottom = isChatSheetOpen)
-                tvCoreCaption.text = reply
-
-                if (speakReply) {
-                    speakReplyOutLoud(reply)
-                }
-            },
-            onError = { errorText, isMissingKey ->
-                if (currentGeneration != requestGeneration || isFinishing || isDestroyed) return@sendMessage
-                activeCall = null
-                removeLoadingIndicator()
-                setThinkingState(false)
-
-                messages.add(
-                    ChatMessage(
-                        id = ChatMessage.nextId(),
-                        sender = ChatMessage.Sender.ERROR,
-                        text = errorText,
-                        actionOpenSettings = isMissingKey
-                    )
-                )
-                submitChatList(scrollToBottom = isChatSheetOpen)
-                tvCoreCaption.text = errorText.lineSequence().firstOrNull().orEmpty()
-            }
-        )
-    }
-
-    private fun speakReplyOutLoud(reply: String) {
-        val elevenKey = AetherPrefs.getElevenLabsKey(this)
-        val voiceId = AetherPrefs.getVoiceId(this)
-        ttsManager.speak(
-            text = reply,
-            elevenLabsApiKey = elevenKey,
-            voiceId = voiceId,
-            onStart = {
-                if (!isFinishing && !isDestroyed && !isListening && !isRequestInFlight) {
-                    applyCyberUiState(HudState.SPEAKING)
-                }
-            },
-            onFinished = {
-                if (!isFinishing && !isDestroyed && !isListening && !isRequestInFlight) {
-                    applyCyberUiState(HudState.ONLINE)
-                }
-            }
-        )
     }
 
     private fun showSettingsDialog() {
@@ -974,13 +894,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun trimHistoryIfNeeded() {
-        while (conversationHistory.size > MAX_HISTORY_TURNS && conversationHistory.size >= 2) {
-            conversationHistory.removeAt(0)
-            conversationHistory.removeAt(0)
-        }
-    }
-
     private fun updateEmptyHintVisibility() {
         tvSheetEmptyHint.visibility = if (messages.isEmpty()) View.VISIBLE else View.GONE
     }
@@ -1002,22 +915,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        // UltronVoiceService stays alive for continuous background listening.
         telemetryHandler.removeCallbacks(telemetryRunnable)
-        activeCall?.cancel()
-        activeCall = null
         faceBreathingAnimator?.cancel()
         micPulseAnimator?.cancel()
-        try {
-            speechRecognizer?.destroy()
-        } catch (_: Exception) {
-        }
-        speechRecognizer = null
-        ttsManager.release()
+        unregisterServiceReceiver()
         super.onDestroy()
     }
 
     private companion object {
-        const val MAX_HISTORY_TURNS = 20
         const val TELEMETRY_INTERVAL_MS = 15_000L
     }
 }
